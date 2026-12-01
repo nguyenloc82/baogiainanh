@@ -1,7 +1,7 @@
 import { getApps, initializeApp } from 'firebase/app';
 import { getFirestore } from 'firebase/firestore';
 
-export const firebaseConfig = {
+const firebaseConfig = {
   apiKey: 'AIzaSyBoR-sz1hjQ8OuXdK-7E5btZOPh4q7yaQg',
   authDomain: 'databaogiainanh.firebaseapp.com',
   projectId: 'databaogiainanh',
@@ -11,7 +11,7 @@ export const firebaseConfig = {
   measurementId: 'G-2NXV4CP7VS',
 };
 
-export const firebaseApp =
+const firebaseApp =
   getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 
 export const firestoreDb = getFirestore(firebaseApp);

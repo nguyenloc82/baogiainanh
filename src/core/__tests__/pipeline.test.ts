@@ -5,7 +5,14 @@ import {
   buildGridSlots,
   buildGridSlotsFromMm,
   DEFAULT_SLOT_AREA,
+  detectFrameSlotsFromRgba,
+  detectFrameSlotsInRoi,
+  detectSlotsFromSampleRegion,
   inspectSlotsSpacing,
+  mirrorSlotsHorizontally,
+  recordFrameUsage,
+  regularizeDetectedGridSlots,
+  selectFramesForPicker,
 } from '../../config/photoboothFrames';
 import type { PhotoItem, PhotoboothFrame } from '../../types';
 import { detectPresetFromPath } from '../fileLoader';
@@ -15,12 +22,17 @@ import {
   getFrameSlots,
   getPhotoboothSlotRects,
   getStandardFrameInnerSlot,
+  isPointInsideSlotShape,
   mapSlotNormToCellMm,
   paginatePhotoboothCards,
   punchSlotWindowsInRgba,
   resolveStandardCellFrame,
 } from '../photoboothRenderer';
 import { calculateQuote } from '../pricingEngine';
+import {
+  buildLibraryEntries,
+  filterAndSortLibraryEntries,
+} from '../frameLibraryUtils';
 import { packPhotoboothQueueToSheets } from '../photoboothPacker';
 import { paginatePhotosToSheets } from '../sheetPaginator';
 
@@ -606,5 +618,732 @@ describe('photoboothRenderer', () => {
     expect(rgba[(4 * w + 4) * 4 + 3]).toBe(255);
     // Viền ngoài (0,0) giữ nguyên alpha = 255
     expect(rgba[3]).toBe(255);
+  });
+
+  it('auto-detects 6 photo slots on an opaque DALAT-style frame with header, stripes, and pastel stamp borders', () => {
+    const w = 200;
+    const h = 300;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const setPx = (x: number, y: number, r: number, g: number, b: number, a = 255) => {
+      if (x < 0 || x >= w || y < 0 || y >= h) return;
+      const off = (y * w + x) * 4;
+      rgba[off] = r;
+      rgba[off + 1] = g;
+      rgba[off + 2] = b;
+      rgba[off + 3] = a;
+    };
+
+    // Nền kem hồng nhạt #FDF1F1
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        setPx(x, y, 253, 241, 241);
+      }
+    }
+
+    // Sọc đỏ/xanh ở 2 bên mép và giữa (x=0..7, 96..103, 192..199)
+    for (let y = 0; y < h; y += 1) {
+      const isRed = Math.floor(y / 12) % 2 === 0;
+      const [sr, sg, sb] = isRed ? [165, 28, 36] : [26, 62, 110];
+      for (let x = 0; x < 7; x += 1) setPx(x, y, sr, sg, sb);
+      for (let x = 96; x <= 103; x += 1) setPx(x, y, sr, sg, sb);
+      for (let x = 193; x < 200; x += 1) setPx(x, y, sr, sg, sb);
+    }
+
+    // Chữ tiêu đề "DALAT 2026" vùng trên (y=18..75)
+    for (let y = 20; y < 70; y += 6) {
+      for (let x = 22; x < 85; x += 5) setPx(x, y, 165, 28, 36);
+      for (let x = 115; x < 178; x += 5) setPx(x, y, 26, 62, 110);
+    }
+
+    // 6 ô ảnh (2 cột x 3 hàng) bên trong viền tem pastel #EBD7D4, lõi #EEF2F6
+    const colXs = [18, 114];
+    const rowYs = [96, 156, 216];
+    const slotW = 68;
+    const slotH = 48;
+    for (const sy of rowYs) {
+      for (const sx of colXs) {
+        // Viền tem pastel dày 3px
+        for (let y = sy - 3; y < sy + slotH + 3; y += 1) {
+          for (let x = sx - 3; x < sx + slotW + 3; x += 1) {
+            setPx(x, y, 232, 208, 204);
+          }
+        }
+        // Lõi cửa sổ ảnh #EEF2F6 (kèm chữ placeholder nhỏ ở giữa)
+        for (let y = sy; y < sy + slotH; y += 1) {
+          for (let x = sx; x < sx + slotW; x += 1) {
+            setPx(x, y, 238, 242, 246);
+          }
+        }
+        for (let y = sy + 20; y < sy + 27; y += 1) {
+          for (let x = sx + 28; x < sx + 39; x += 2) {
+            setPx(x, y, 71, 85, 105);
+          }
+        }
+      }
+    }
+
+    // Tem trang trí nhỏ góc dưới phải (nhỏ hơn ngưỡng ô ảnh)
+    for (let y = 274; y < 292; y += 1) {
+      for (let x = 166; x < 178; x += 1) {
+        setPx(x, y, 220, 175, 130);
+      }
+    }
+
+    const result = detectFrameSlotsFromRgba(rgba, w, h);
+    expect(result.method).toBe('opaque');
+    expect(result.detectedSlots).toHaveLength(6);
+
+    // Kiểm tra thứ tự đọc (trên -> dưới, trái -> phải) và độ chính xác vị trí
+    expect(result.detectedSlots[0].x * w).toBeCloseTo(18, 0);
+    expect(result.detectedSlots[0].y * h).toBeCloseTo(96, 0);
+    expect(result.detectedSlots[0].width * w).toBeCloseTo(slotW, 0);
+    expect(result.detectedSlots[0].height * h).toBeCloseTo(slotH, 0);
+    expect(result.detectedSlots[5].x * w).toBeCloseTo(114, 0);
+    expect(result.detectedSlots[5].y * h).toBeCloseTo(216, 0);
+  });
+
+  it('detects white opaque slots on white background separated by thin 1px borders', () => {
+    const w = 160;
+    const h = 240;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    rgba.fill(255); // Toàn bộ nền trắng tinh (alpha = 255)
+
+    const boxes = [
+      { x: 20, y: 30, bw: 120, bh: 80 },
+      { x: 20, y: 130, bw: 120, bh: 80 },
+    ];
+    for (const box of boxes) {
+      for (let x = box.x; x < box.x + box.bw; x += 1) {
+        for (const y of [box.y, box.y + box.bh - 1]) {
+          const off = (y * w + x) * 4;
+          rgba[off] = 30;
+          rgba[off + 1] = 30;
+          rgba[off + 2] = 30;
+        }
+      }
+      for (let y = box.y; y < box.y + box.bh; y += 1) {
+        for (const x of [box.x, box.x + box.bw - 1]) {
+          const off = (y * w + x) * 4;
+          rgba[off] = 30;
+          rgba[off + 1] = 30;
+          rgba[off + 2] = 30;
+        }
+      }
+    }
+
+    const result = detectFrameSlotsFromRgba(rgba, w, h);
+    expect(result.method).toBe('opaque');
+    expect(result.detectedSlots).toHaveLength(2);
+    expect(result.detectedSlots[0].y * h).toBeGreaterThanOrEqual(30);
+    expect(result.detectedSlots[1].y * h).toBeGreaterThanOrEqual(130);
+  });
+
+  it('detects transparent alpha holes while ignoring outer transparent rounded corners and supports maxSlots=1', () => {
+    const w = 120;
+    const h = 180;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const off = (y * w + x) * 4;
+        const isOuterCorner = (x < 6 && y < 6) || (x > 113 && y < 6);
+        const isHole1 = x >= 15 && x < 105 && y >= 20 && y < 85;
+        const isHole2 = x >= 15 && x < 105 && y >= 95 && y < 160;
+        rgba[off] = 250;
+        rgba[off + 1] = 240;
+        rgba[off + 2] = 240;
+        rgba[off + 3] = isOuterCorner || isHole1 || isHole2 ? 0 : 255;
+      }
+    }
+
+    const multi = detectFrameSlotsFromRgba(rgba, w, h);
+    expect(multi.method).toBe('alpha');
+    expect(multi.detectedSlots).toHaveLength(2);
+
+    const single = detectFrameSlotsFromRgba(rgba, w, h, { maxSlots: 1 });
+    expect(single.detectedSlots).toHaveLength(1);
+  });
+
+  it('regularizes slight grid jitter on uniform grids while leaving staggered collages untouched', () => {
+    const jittered = [
+      { x: 0.1, y: 0.2, width: 0.34, height: 0.2 },
+      { x: 0.565, y: 0.204, width: 0.336, height: 0.196 },
+      { x: 0.103, y: 0.502, width: 0.338, height: 0.202 },
+      { x: 0.56, y: 0.498, width: 0.342, height: 0.198 },
+    ];
+    const aligned = regularizeDetectedGridSlots(jittered);
+    expect(aligned[0].width).toBeCloseTo(aligned[1].width, 5);
+    expect(aligned[0].height).toBeCloseTo(aligned[2].height, 5);
+    expect(aligned[0].y).toBeCloseTo(aligned[1].y, 5);
+    expect(aligned[0].x).toBeCloseTo(aligned[2].x, 5);
+
+    const staggered = [
+      { x: 0.08, y: 0.12, width: 0.4, height: 0.5 },
+      { x: 0.56, y: 0.3, width: 0.32, height: 0.28 },
+    ];
+    expect(regularizeDetectedGridSlots(staggered)).toEqual(staggered);
+  });
+
+  it('ignores wide text-banner headers like PHOTOBOOTH on mockup frames and punches textured mockup photo slots cleanly', () => {
+    const w = 160;
+    const h = 240;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const setPx = (x: number, y: number, r: number, g: number, b: number, a = 255) => {
+      const off = (y * w + x) * 4;
+      rgba[off] = r;
+      rgba[off + 1] = g;
+      rgba[off + 2] = b;
+      rgba[off + 3] = a;
+    };
+
+    // Nền tối #363135 bao ngoài
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) setPx(x, y, 54, 49, 53);
+    }
+
+    // Dải ticket trắng bên trái (x=15..75, y=15..210)
+    for (let y = 15; y < 210; y += 1) {
+      for (let x = 15; x < 75; x += 1) setPx(x, y, 245, 246, 248);
+    }
+    // Đường đứt nét ngăn header (y=50)
+    for (let x = 15; x < 75; x += 4) {
+      setPx(x, 50, 60, 60, 60);
+      setPx(x + 1, 50, 60, 60, 60);
+    }
+    // Chữ "PHOTOBOOTH" trải rộng giữa vùng header (y=30..36, x=22..68)
+    for (let y = 30; y <= 36; y += 1) {
+      for (let x = 22; x <= 68; x += 4) setPx(x, y, 30, 30, 30);
+    }
+    // Vùng ảnh mẫu nhiều màu sắc bên dưới (x=20..70, y=60..115)
+    for (let y = 60; y < 115; y += 1) {
+      for (let x = 20; x < 70; x += 1) {
+        setPx(x, y, (x * 17) % 255, (y * 23) % 255, ((x + y) * 11) % 255);
+      }
+    }
+
+    // Không nhận diện nhầm vùng chữ "PHOTOBOOTH" làm ô ảnh
+    const detection = detectFrameSlotsFromRgba(rgba, w, h);
+    expect(detection.detectedSlots).toHaveLength(0);
+
+    // Khi người dùng khoanh thủ công lên vùng ảnh mẫu, punchSlotWindowsInRgba phải đục sạch toàn bộ ảnh mẫu
+    punchSlotWindowsInRgba(rgba, w, h, [
+      { x: 20 / w, y: 60 / h, width: 50 / w, height: 55 / h },
+    ]);
+    expect(rgba[(85 * w + 45) * 4 + 3]).toBe(0);
+    expect(rgba[(65 * w + 25) * 4 + 3]).toBe(0);
+    // Vùng nền trắng ngoài ô vẫn giữ nguyên alpha = 255
+    expect(rgba[(18 * w + 20) * 4 + 3]).toBe(255);
+  });
+
+  it('finds all 6 textured sample-photo slots on a 2-strip mockup when user draws 1 sample region', () => {
+    const w = 180;
+    const h = 270;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+      const off = (y * w + x) * 4;
+      rgba[off] = r;
+      rgba[off + 1] = g;
+      rgba[off + 2] = b;
+      rgba[off + 3] = 255;
+    };
+
+    // Nền tối ngoài #363135
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) setPx(x, y, 54, 49, 53);
+    }
+
+    // 2 dải ticket trắng #FFFFFF
+    const strips = [
+      { x0: 14, x1: 82, y0: 15, y1: 235 },
+      { x0: 96, x1: 164, y0: 35, y1: 255 },
+    ];
+    for (const st of strips) {
+      for (let y = st.y0; y <= st.y1; y += 1) {
+        for (let x = st.x0; x <= st.x1; x += 1) setPx(x, y, 252, 252, 252);
+      }
+      // Tiêu đề chữ ở đầu vé
+      for (let y = st.y0 + 14; y <= st.y0 + 20; y += 1) {
+        for (let x = st.x0 + 10; x <= st.x1 - 10; x += 4) setPx(x, y, 40, 40, 40);
+      }
+      // Barcode ở cuối vé
+      for (let y = st.y1 - 18; y <= st.y1 - 8; y += 1) {
+        for (let x = st.x0 + 10; x <= st.x1 - 10; x += 3) setPx(x, y, 30, 30, 30);
+      }
+      // 3 ảnh mẫu nhiều màu sắc cách nhau bằng khe trắng 6px
+      const photoW = 54;
+      const photoH = 44;
+      const px0 = st.x0 + 7;
+      for (let r = 0; r < 3; r += 1) {
+        const py0 = st.y0 + 36 + r * (photoH + 6);
+        for (let y = py0; y < py0 + photoH; y += 1) {
+          for (let x = px0; x < px0 + photoW; x += 1) {
+            setPx(x, y, 60 + ((x * 13) % 140), 70 + ((y * 17) % 120), 90 + (((x + y) * 7) % 110));
+          }
+        }
+      }
+    }
+
+    // Người dùng khoanh hơi lệch/rộng quanh ô ảnh mẫu đầu tiên của dải trái
+    const roughSample = {
+      x: 18 / w,
+      y: 48 / h,
+      width: 60 / w,
+      height: 50 / h,
+    };
+    const res = detectSlotsFromSampleRegion(rgba, w, h, roughSample);
+    expect(res.detectedSlots).toHaveLength(6);
+    expect(res.detectedSlots[0].width * w).toBeCloseTo(54, 0);
+    expect(res.detectedSlots[0].height * h).toBeCloseTo(44, 0);
+  });
+
+  it('detects slots strictly inside a user-drawn ROI box while ignoring noisy regions outside ROI', () => {
+    const w = 160;
+    const h = 240;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const off = (y * w + x) * 4;
+        rgba[off] = 245;
+        rgba[off + 1] = 240;
+        rgba[off + 2] = 240;
+        rgba[off + 3] = 255;
+      }
+    }
+    // Ô gây nhiễu ở vùng trên (ngoài ROI)
+    for (let y = 20; y < 60; y += 1) {
+      for (let x = 25; x < 135; x += 1) {
+        const off = (y * w + x) * 4;
+        rgba[off] = 210;
+        rgba[off + 1] = 230;
+        rgba[off + 2] = 255;
+      }
+    }
+    // 2 ô ảnh thật nằm trong vùng dưới (bên trong ROI)
+    for (const [sy, shBox] of [
+      [90, 55],
+      [160, 55],
+    ]) {
+      for (let y = sy; y < sy + shBox; y += 1) {
+        for (let x = 25; x < 135; x += 1) {
+          const off = (y * w + x) * 4;
+          rgba[off] = 255;
+          rgba[off + 1] = 255;
+          rgba[off + 2] = 255;
+        }
+      }
+    }
+
+    const roi = { x: 10 / w, y: 75 / h, width: 140 / w, height: 155 / h };
+    const res = detectFrameSlotsInRoi(rgba, w, h, roi);
+    expect(res.detectedSlots).toHaveLength(2);
+    expect(res.detectedSlots[0].y * h).toBeCloseTo(90, 0);
+    expect(res.detectedSlots[1].y * h).toBeCloseTo(160, 0);
+  });
+
+  it('builds, filters, searches, and sorts unified photobooth and standard frames for the library page', () => {
+    const pbFrames: PhotoboothFrame[] = [
+      {
+        id: 'pb-custom-1700000000100-0',
+        name: 'Dalat Vintage 2026',
+        slotPreset: 'custom-grid',
+        slotCount: 6,
+        widthMm: 100,
+        heightMm: 150,
+        customSlots: [
+          { x: 0.1, y: 0.2, width: 0.3, height: 0.2 },
+          { x: 0.5, y: 0.2, width: 0.3, height: 0.2 },
+          { x: 0.1, y: 0.45, width: 0.3, height: 0.2 },
+          { x: 0.5, y: 0.45, width: 0.3, height: 0.2 },
+          { x: 0.1, y: 0.7, width: 0.3, height: 0.2 },
+          { x: 0.5, y: 0.7, width: 0.3, height: 0.2 },
+        ],
+        slotsLocked: true,
+        backgroundColor: '#FFFFFF',
+        textColor: '#000000',
+      },
+      {
+        id: 'pb-custom-1700000000200-0',
+        name: 'Alpha Strip 4',
+        slotPreset: 'strip-4',
+        slotCount: 4,
+        widthMm: 50,
+        heightMm: 150,
+        backgroundColor: '#FFFFFF',
+        textColor: '#000000',
+      },
+    ];
+    const stdFrames: PhotoboothFrame[] = [
+      {
+        id: 'std-frame-1700000000300-0',
+        name: 'Khung hoa 6x9',
+        slotPreset: 'custom-grid',
+        slotCount: 1,
+        widthMm: 60,
+        heightMm: 90,
+        customSlots: [{ x: 0.08, y: 0.08, width: 0.84, height: 0.84 }],
+        slotsLocked: true,
+        backgroundColor: '#FFFFFF',
+        textColor: '#000000',
+      },
+    ];
+
+    const entries = buildLibraryEntries(pbFrames, stdFrames);
+    expect(entries).toHaveLength(3);
+
+    const newest = filterAndSortLibraryEntries(entries, { sortBy: 'newest' });
+    expect(newest.map((e) => e.frame.id)).toEqual([
+      'std-frame-1700000000300-0',
+      'pb-custom-1700000000200-0',
+      'pb-custom-1700000000100-0',
+    ]);
+
+    const lockedOnly = filterAndSortLibraryEntries(entries, {
+      lockFilter: 'locked',
+      sortBy: 'slots',
+    });
+    expect(lockedOnly).toHaveLength(2);
+    expect(lockedOnly[0].frame.name).toBe('Dalat Vintage 2026');
+
+    const bySizeSearch = filterAndSortLibraryEntries(entries, {
+      query: '50x150',
+      kind: 'photobooth',
+    });
+    expect(bySizeSearch).toHaveLength(1);
+    expect(bySizeSearch[0].frame.name).toBe('Alpha Strip 4');
+  });
+
+  it('finds all 6 white-bordered photo slots across two differently colored strips with overlapping stickers and header text', () => {
+    const w = 180;
+    const h = 270;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+      if (x < 0 || x >= w || y < 0 || y >= h) return;
+      const off = (y * w + x) * 4;
+      rgba[off] = r;
+      rgba[off + 1] = g;
+      rgba[off + 2] = b;
+      rgba[off + 3] = 255;
+    };
+
+    // Dải trái nền xanh ô-liu (x=0..89), dải phải nền nâu đậm (x=90..179)
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < 90; x += 1) setPx(x, y, 124, 129, 75);
+      for (let x = 90; x < w; x += 1) setPx(x, y, 78, 50, 34);
+    }
+
+    // Chữ "Days" sát phía trên ô #1 (y=36..44)
+    for (let y = 36; y <= 44; y += 1) {
+      for (let x = 22; x <= 68; x += 3) setPx(x, y, 238, 226, 200);
+    }
+
+    const colXs = [14, 104];
+    const rowYs = [52, 114, 176];
+    const slotW = 64;
+    const slotH = 52;
+
+    for (const sy of rowYs) {
+      for (const sx of colXs) {
+        // Viền trắng mỏng 2px quanh từng ô ảnh
+        for (let y = sy - 2; y < sy + slotH + 2; y += 1) {
+          for (let x = sx - 2; x < sx + slotW + 2; x += 1) setPx(x, y, 255, 255, 255);
+        }
+        // Ảnh mẫu nhiều chi tiết bên trong
+        for (let y = sy; y < sy + slotH; y += 1) {
+          for (let x = sx; x < sx + slotW; x += 1) {
+            setPx(x, y, 50 + ((x * 19) % 160), 60 + ((y * 23) % 150), 70 + (((x + y) * 13) % 140));
+          }
+        }
+      }
+    }
+
+    // Sticker màu đè lên góc nối giữa các ô
+    for (let y = 102; y < 118; y += 1) {
+      for (let x = 10; x < 24; x += 1) setPx(x, y, 240, 120, 140);
+      for (let x = 158; x < 174; x += 1) setPx(x, y, 250, 210, 90);
+    }
+
+    // Người dùng khoanh ô #1 hơi lẹm lên phía chữ "Days" (y=38..104)
+    const roughSample = {
+      x: 12 / w,
+      y: 38 / h,
+      width: 68 / w,
+      height: 67 / h,
+    };
+
+    const res = detectSlotsFromSampleRegion(rgba, w, h, roughSample);
+    expect(res.detectedSlots).toHaveLength(6);
+    // Ô #1 phải bám sát cạnh trên của ảnh (y=52), không ăn lên chữ "Days" (y=36..44)
+    expect(res.detectedSlots[0].y * h).toBeGreaterThanOrEqual(50);
+    expect(res.detectedSlots[0].y * h).toBeLessThanOrEqual(54);
+    expect(res.detectedSlots[0].height * h).toBeCloseTo(slotH, -1);
+  });
+
+  it('auto-detects and ROI-detects 6 textured photo slots without white inner rings across olive + brown strips', () => {
+    const w = 180;
+    const h = 270;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+      if (x < 0 || x >= w || y < 0 || y >= h) return;
+      const off = (y * w + x) * 4;
+      rgba[off] = r;
+      rgba[off + 1] = g;
+      rgba[off + 2] = b;
+      rgba[off + 3] = 255;
+    };
+
+    // Viền trắng ngoài + 2 dải nền khác màu (ô-liu trái, nâu đậm phải) + đường chia giữa
+    rgba.fill(255);
+    for (let y = 6; y < h - 6; y += 1) {
+      for (let x = 6; x < 88; x += 1) setPx(x, y, 134, 136, 98);
+      for (let x = 92; x < w - 6; x += 1) setPx(x, y, 89, 53, 35);
+    }
+    for (let y = 6; y < h - 6; y += 4) {
+      setPx(90, y, 90, 90, 90);
+      setPx(90, y + 1, 90, 90, 90);
+    }
+
+    // Tiêu đề "Groovy Days" / "GROOVY BABY" phía trên và chữ cuối phía dưới
+    for (let y = 14; y <= 34; y += 2) {
+      for (let x = 18; x <= 78; x += 4) setPx(x, y, 236, 224, 200);
+      for (let x = 100; x <= 162; x += 4) setPx(x, y, 240, 145, 95);
+    }
+    for (let y = 235; y <= 252; y += 2) {
+      for (let x = 20; x <= 76; x += 4) setPx(x, y, 240, 228, 206);
+      for (let x = 104; x <= 160; x += 4) setPx(x, y, 240, 228, 206);
+    }
+
+    // 6 ảnh mẫu trực tiếp trên nền màu (không có viền trắng bao quanh ô)
+    const colXs = [13, 99];
+    const rowYs = [46, 108, 170];
+    const slotW = 68;
+    const slotH = 54;
+    for (const sy of rowYs) {
+      for (const sx of colXs) {
+        for (let y = sy; y < sy + slotH; y += 1) {
+          for (let x = sx; x < sx + slotW; x += 1) {
+            setPx(
+              x,
+              y,
+              45 + ((x * 23) % 175),
+              55 + ((y * 19) % 165),
+              65 + (((x + y) * 13) % 150)
+            );
+          }
+        }
+      }
+    }
+
+    // Sticker đè góc rìa giữa các hàng
+    for (let y = 97; y < 112; y += 1) {
+      for (let x = 9; x < 24; x += 1) setPx(x, y, 238, 125, 145);
+      for (let x = 158; x < 172; x += 1) setPx(x, y, 245, 210, 95);
+    }
+
+    const fullRes = detectFrameSlotsFromRgba(rgba, w, h);
+    expect(fullRes.method).toBe('opaque');
+    expect(fullRes.detectedSlots).toHaveLength(6);
+    expect(fullRes.detectedSlots[0].y * h).toBeGreaterThanOrEqual(43);
+
+    const roiRes = detectFrameSlotsInRoi(rgba, w, h, {
+      x: 10 / w,
+      y: 42 / h,
+      width: 162 / w,
+      height: 188 / h,
+    });
+    expect(roiRes.method).toBe('opaque');
+    expect(roiRes.detectedSlots).toHaveLength(6);
+
+    const sampleRes = detectSlotsFromSampleRegion(rgba, w, h, {
+      x: 12 / w,
+      y: 44 / h,
+      width: 70 / w,
+      height: 58 / h,
+    });
+    expect(sampleRes.detectedSlots).toHaveLength(6);
+  });
+});
+
+describe('non-rectangular slot shapes & horizontal mirroring', () => {
+  it('checks geometric containment and preserves rounded/ellipse corners during punchSlotWindowsInRgba', () => {
+    const rect = { x: 10, y: 10, width: 60, height: 60 };
+    // Bo góc ('rounded'): 4 góc ngoài cung bo phải nằm ngoài hình dáng ô
+    expect(isPointInsideSlotShape(11, 11, rect, 'rounded', 0.25)).toBe(false);
+    expect(isPointInsideSlotShape(40, 20, rect, 'rounded', 0.25)).toBe(true);
+    expect(isPointInsideSlotShape(40, 40, rect, 'rounded', 0.25)).toBe(true);
+
+    // Ellipse loại bỏ cả 4 góc AABB
+    expect(isPointInsideSlotShape(11, 11, rect, 'ellipse')).toBe(false);
+    expect(isPointInsideSlotShape(40, 40, rect, 'ellipse')).toBe(true);
+
+    // Đục lỗ mockup ellipse: 4 góc ngoài đường tròn phải giữ alpha=255, tâm ô phải bị đục alpha=0
+    const w = 80;
+    const h = 80;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = (y * w + x) * 4;
+        if (x >= 10 && x < 70 && y >= 10 && y < 70) {
+          // Ảnh mẫu nhiều chi tiết bên trong AABB
+          rgba[i] = 40 + ((x * 17) % 180);
+          rgba[i + 1] = 50 + ((y * 23) % 170);
+          rgba[i + 2] = 60 + (((x + y) * 13) % 160);
+        } else {
+          rgba[i] = 240;
+          rgba[i + 1] = 235;
+          rgba[i + 2] = 225;
+        }
+        rgba[i + 3] = 255;
+      }
+    }
+
+    punchSlotWindowsInRgba(rgba, w, h, [
+      {
+        x: 10 / w,
+        y: 10 / h,
+        width: 60 / w,
+        height: 60 / h,
+        shape: 'ellipse',
+      },
+    ]);
+
+    const topLeftCornerAlpha = rgba[(11 * w + 11) * 4 + 3];
+    const bottomRightCornerAlpha = rgba[(68 * w + 68) * 4 + 3];
+    const centerAlpha = rgba[(40 * w + 40) * 4 + 3];
+    expect(topLeftCornerAlpha).toBe(255);
+    expect(bottomRightCornerAlpha).toBe(255);
+    expect(centerAlpha).toBe(0);
+  });
+
+  it('mirrors 3 mixed-shape left strip slots to 6 symmetric slots', () => {
+    const leftSlots = [
+      { x: 0.06, y: 0.1, width: 0.38, height: 0.25, shape: 'ellipse' as const },
+      { x: 0.06, y: 0.38, width: 0.38, height: 0.24, shape: 'rect' as const },
+      { x: 0.06, y: 0.65, width: 0.38, height: 0.25, shape: 'rounded' as const, borderRadius: 0.2 },
+    ];
+    const mirrored = mirrorSlotsHorizontally(leftSlots);
+    expect(mirrored).toHaveLength(6);
+    // Hàng 1: Ô 1 & Ô 2 đều ellipse, Ô 2 đối xứng x = 1 - 0.06 - 0.38 = 0.56
+    expect(mirrored[0].shape).toBe('ellipse');
+    expect(mirrored[1].shape).toBe('ellipse');
+    expect(mirrored[1].x).toBeCloseTo(0.56, 3);
+    // Hàng 2: Ô 3 & Ô 4 rect
+    expect(mirrored[2].shape).toBe('rect');
+    expect(mirrored[3].shape).toBe('rect');
+    // Hàng 3: Ô 5 & Ô 6 rounded giữ nguyên borderRadius
+    expect(mirrored[4].shape).toBe('rounded');
+    expect(mirrored[5].shape).toBe('rounded');
+    expect(mirrored[5].borderRadius).toBeCloseTo(0.2, 3);
+  });
+
+  it('detects circular slots using shapeHint in sample-guided detection', () => {
+    const w = 180;
+    const h = 240;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+      const i = (y * w + x) * 4;
+      rgba[i] = r;
+      rgba[i + 1] = g;
+      rgba[i + 2] = b;
+      rgba[i + 3] = 255;
+    };
+
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) setPx(x, y, 235, 228, 215);
+    }
+
+    const centers = [
+      { cx: 48, cy: 64 },
+      { cx: 132, cy: 64 },
+      { cx: 48, cy: 164 },
+      { cx: 132, cy: 164 },
+    ];
+    const radius = 30;
+    for (const { cx, cy } of centers) {
+      for (let y = cy - radius; y <= cy + radius; y += 1) {
+        for (let x = cx - radius; x <= cx + radius; x += 1) {
+          if ((x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2) {
+            setPx(x, y, 40 + ((x * 21) % 170), 60 + ((y * 19) % 150), 90 + (((x + y) * 11) % 130));
+          }
+        }
+      }
+    }
+
+    const sampleEllipse = {
+      x: (centers[0].cx - radius) / w,
+      y: (centers[0].cy - radius) / h,
+      width: (radius * 2) / w,
+      height: (radius * 2) / h,
+    };
+    const res = detectSlotsFromSampleRegion(rgba, w, h, sampleEllipse, {
+      shapeHint: 'ellipse',
+    });
+    expect(res.detectedSlots).toHaveLength(4);
+    for (const slot of res.detectedSlots) {
+      expect(slot.shape).toBe('ellipse');
+    }
+  });
+});
+
+describe('frame picker usage ranking & search', () => {
+  it('returns top 5 most-used/recent frames by default and filters all frames on search query', () => {
+    const makeFrame = (id: string, name: string, widthMm = 100, slotCount = 6): PhotoboothFrame => ({
+      id,
+      name,
+      slotPreset: 'custom-grid',
+      slotCount,
+      widthMm,
+      heightMm: 150,
+      backgroundColor: '#FFFFFF',
+      textColor: '#1E293B',
+    });
+
+    const frames = [
+      makeFrame('f1', 'Classic White', 100, 6),
+      makeFrame('f2', 'Pink Bow', 84, 3),
+      makeFrame('f3', 'Vintage Ribbon', 100, 4),
+      makeFrame('f4', 'Retro Film', 100, 6),
+      makeFrame('f5', 'Pastel Blossom', 84, 6),
+      makeFrame('f6', 'Graduation Blue', 100, 6),
+      makeFrame('f7', 'Wedding Minimal', 84, 3),
+    ];
+
+    let usage = recordFrameUsage('f6', {}, 100);
+    usage = recordFrameUsage('f6', usage, 200);
+    usage = recordFrameUsage('f6', usage, 300);
+    usage = recordFrameUsage('f4', usage, 250);
+    usage = recordFrameUsage('f4', usage, 350);
+    usage = recordFrameUsage('f2', usage, 500);
+    usage = recordFrameUsage('f7', usage, 400);
+    usage = recordFrameUsage('f3', usage, 150);
+
+    // Top 5 khi không tìm kiếm: f6 (3 lần), f4 (2 lần), f2 (1 lần, ts 500), f7 (1 lần, ts 400), f3 (1 lần, ts 150)
+    const top5 = selectFramesForPicker(frames, {
+      usageMap: usage,
+      limit: 5,
+    });
+    expect(top5.map((f) => f.id)).toEqual(['f6', 'f4', 'f2', 'f7', 'f3']);
+
+    // Nếu frame đang chọn là f1 (chưa nằm trong top 5), vẫn giữ hiển thị trong 5 mục để không bị mất dấu
+    const top5WithActive = selectFramesForPicker(frames, {
+      usageMap: usage,
+      selectedFrameId: 'f1',
+      limit: 5,
+    });
+    expect(top5WithActive).toHaveLength(5);
+    expect(top5WithActive.some((f) => f.id === 'f1')).toBe(true);
+
+    // Tìm kiếm theo tên hoặc kích thước phải tìm xuyên suốt toàn bộ danh sách
+    const bySize = selectFramesForPicker(frames, {
+      query: '84',
+      usageMap: usage,
+      limit: 5,
+    });
+    expect(bySize.map((f) => f.id)).toEqual(['f2', 'f7', 'f5']);
+
+    const byName = selectFramesForPicker(frames, {
+      query: 'classic',
+      usageMap: usage,
+      limit: 5,
+    });
+    expect(byName.map((f) => f.id)).toEqual(['f1']);
   });
 });

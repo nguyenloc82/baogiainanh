@@ -1,15 +1,15 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
-  ChevronDown,
-  ChevronUp,
   FileDown,
   FolderOpen,
   Frame,
   Gift,
   ImagePlus,
   Layers,
+  LayoutGrid,
+  Lock,
   Maximize2,
   Minus,
   Pencil,
@@ -18,6 +18,7 @@ import {
   RotateCw,
   Ruler,
   Scissors,
+  Search,
   Shuffle,
   SlidersHorizontal,
   Trash2,
@@ -25,10 +26,25 @@ import {
   X,
 } from 'lucide-react';
 import {
-  DEFAULT_SLOT_AREA,
-  analyzeFrameImage,
-  readFileAsDataUrl,
+  type FrameUsageMap,
+  selectFramesForPicker,
 } from '../config/photoboothFrames';
+import type { LibraryKindFilter } from '../core/frameLibraryUtils';
+import { MaterialForm } from './MaterialForm';
+import {
+  PhotoboothFrameModal,
+  type PhotoboothFrameInputPayload,
+} from './PhotoboothFrameModal';
+import {
+  SidebarBarActionButton,
+  SidebarSection,
+} from './SidebarSection';
+import {
+  StandardFrameModal,
+  type StandardFrameInputPayload,
+} from './StandardFrameModal';
+import { DismissibleBanner } from './ui/DismissibleBanner';
+import { NumberField } from './ui/NumberField';
 import {
   MAX_GUTTER_MM,
   MIN_GUTTER_MM,
@@ -52,11 +68,7 @@ import type {
   PhotoboothCardSpec,
   PhotoboothFrame,
   PhotoboothGiftConfig,
-  PhotoboothOverlayMode,
   PhotoboothPrintMode,
-  PhotoboothSlotArea,
-  PhotoboothSlotPreset,
-  PhotoboothSlotRect,
   PhotoboothViewMode,
   StandardFrameAssignMode,
 } from '../types';
@@ -79,26 +91,15 @@ interface ControlSidebarProps {
   onAppModeChange: (mode: AppMode) => void;
   photoboothViewMode: PhotoboothViewMode;
   photoboothFrames: PhotoboothFrame[];
+  frameUsageMap?: FrameUsageMap;
   selectedFrameId: string;
   onSelectFrame: (frameId: string) => void;
-  onAddCustomFrames: (
-    inputs: {
-      name: string;
-      slotPreset: PhotoboothSlotPreset;
-      widthMm: number;
-      heightMm: number;
-      pixelWidth?: number;
-      pixelHeight?: number;
-      customSlots?: PhotoboothSlotRect[];
-      gridRows?: number;
-      gridCols?: number;
-      slotArea?: PhotoboothSlotArea;
-      overlayMode?: PhotoboothOverlayMode;
-      punchSlotsOnOpaqueFrame?: boolean;
-      overlayImageUrl: string;
-    }[]
+  onAddCustomFrames: (inputs: PhotoboothFrameInputPayload[]) => void;
+  onUpdateCustomFrame: (
+    frameId: string,
+    patch: Partial<PhotoboothFrame>,
+    options?: { openManualEditor?: boolean }
   ) => void;
-  onUpdateCustomFrame: (frameId: string, patch: Partial<PhotoboothFrame>) => void;
   onDeleteCustomFrame: (frameId: string) => void;
   photoboothCopiesPerCard: number;
   onPhotoboothCopiesPerCardChange: (copies: number) => void;
@@ -143,19 +144,7 @@ interface ControlSidebarProps {
   onResetStandardCellOverrides: () => void;
   onToggleStandardFrame: (enabled: boolean) => void;
   onSelectStandardFrame: (frameId: string) => void;
-  onAddStandardFrames: (
-    inputs: {
-      name: string;
-      widthMm: number;
-      heightMm: number;
-      pixelWidth?: number;
-      pixelHeight?: number;
-      customSlots?: PhotoboothSlotRect[];
-      slotArea?: PhotoboothSlotArea;
-      punchSlotsOnOpaqueFrame?: boolean;
-      overlayImageUrl: string;
-    }[]
-  ) => void;
+  onAddStandardFrames: (inputs: StandardFrameInputPayload[]) => void;
   onUpdateStandardFrame: (frameId: string, patch: Partial<PhotoboothFrame>) => void;
   onDeleteStandardFrame: (frameId: string) => void;
   gutterMm: number;
@@ -178,6 +167,9 @@ interface ControlSidebarProps {
   isExportingPdf: boolean;
   pdfProgressText: string | null;
   onExportPdf: () => Promise<void>;
+  isHidden?: boolean;
+  onOpenFrameLibrary: (kind?: LibraryKindFilter) => void;
+  externalAddTrigger?: { kind: 'photobooth' | 'standard'; nonce: number } | null;
 }
 
 const ORIENTATION_OPTIONS: { value: OrientationMode; label: string }[] = [
@@ -191,6 +183,7 @@ export function ControlSidebar({
   onAppModeChange,
   photoboothViewMode,
   photoboothFrames,
+  frameUsageMap = {},
   selectedFrameId,
   onSelectFrame,
   onAddCustomFrames,
@@ -259,6 +252,9 @@ export function ControlSidebar({
   isExportingPdf,
   pdfProgressText,
   onExportPdf,
+  isHidden = false,
+  onOpenFrameLibrary,
+  externalAddTrigger,
 }: ControlSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -276,267 +272,58 @@ export function ControlSidebar({
   const [editMatSheetsPerPack, setEditMatSheetsPerPack] = useState(20);
   const [editMatInkCost, setEditMatInkCost] = useState(1500);
 
-  const frameFileInputRef = useRef<HTMLInputElement | null>(null);
   const giftFileInputRef = useRef<HTMLInputElement | null>(null);
   const cardSpecFileInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingSpecUploadId, setPendingSpecUploadId] = useState<string | null>(null);
   const [showAddFrame, setShowAddFrame] = useState(false);
   const [editingFrameId, setEditingFrameId] = useState<string | null>(null);
-  const [newFrameName, setNewFrameName] = useState('');
-  const [newFrameWidthMm, setNewFrameWidthMm] = useState(100);
-  const [newFrameHeightMm, setNewFrameHeightMm] = useState(150);
-  const [newFrameRows, setNewFrameRows] = useState(3);
-  const [newFrameCols, setNewFrameCols] = useState(2);
-  const [newFrameOverlayMode, setNewFrameOverlayMode] =
-    useState<PhotoboothOverlayMode>('under-frame');
-  const [newFramePunchSlots, setNewFramePunchSlots] = useState<boolean>(true);
-  const [newFrameSlotArea, setNewFrameSlotArea] =
-    useState<PhotoboothSlotArea>(DEFAULT_SLOT_AREA);
-  const [newFramePixelSize, setNewFramePixelSize] = useState<{
-    width: number;
-    height: number;
-  } | null>(null);
-  const [newFrameDetectedSlots, setNewFrameDetectedSlots] = useState<
-    PhotoboothSlotRect[]
-  >([]);
-  const [newFrameUseDetectedSlots, setNewFrameUseDetectedSlots] = useState(false);
-  const [newFrameOverlayUrl, setNewFrameOverlayUrl] = useState('');
-  const [newFrameFileName, setNewFrameFileName] = useState('');
 
-  const stdFrameFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadExpanded, setUploadExpanded] = useState(true);
+  const [materialExpanded, setMaterialExpanded] = useState(true);
   const [stdSizeCollapsed, setStdSizeCollapsed] = useState(false);
   const [stdFrameExpanded, setStdFrameExpanded] = useState<boolean>(
     () => standardFrameEnabled
   );
   const [pbFrameExpanded, setPbFrameExpanded] = useState(true);
+  const [frameSearchQuery, setFrameSearchQuery] = useState('');
+  const [pbModeExpanded, setPbModeExpanded] = useState(true);
+  const [layoutCutExpanded, setLayoutCutExpanded] = useState(true);
+  const [giftExpanded, setGiftExpanded] = useState(true);
+  const [previewChecksExpanded, setPreviewChecksExpanded] = useState(true);
   const [showAddStdFrame, setShowAddStdFrame] = useState(false);
+
+  const openAddFramePopup = () => {
+    setEditingFrameId(null);
+    setShowAddFrame(true);
+  };
+
+  const openEditFramePopup = (frame: PhotoboothFrame) => {
+    onSelectFrame(frame.id);
+    setEditingFrameId(frame.id);
+    setShowAddFrame(true);
+  };
+
+  const closeFramePopup = () => {
+    setShowAddFrame(false);
+    setEditingFrameId(null);
+  };
+
+  useEffect(() => {
+    if (!externalAddTrigger) return;
+    if (externalAddTrigger.kind === 'photobooth') {
+      openAddFramePopup();
+    } else {
+      setShowAddStdFrame(true);
+    }
+  }, [externalAddTrigger]);
+
   const [editingStdFrameId, setEditingStdFrameId] = useState<string | null>(null);
-  const [newStdFrameName, setNewStdFrameName] = useState('');
-  const [newStdFrameOverlayUrl, setNewStdFrameOverlayUrl] = useState('');
-  const [newStdFrameFileName, setNewStdFrameFileName] = useState('');
-  const [newStdFramePixelSize, setNewStdFramePixelSize] = useState<{
-    width: number;
-    height: number;
-  } | null>(null);
-  const [newStdFrameDetectedSlots, setNewStdFrameDetectedSlots] = useState<
-    PhotoboothSlotRect[]
-  >([]);
-  const [newStdFramePunchSlots, setNewStdFramePunchSlots] = useState<boolean>(true);
   const [stdFrameBatchStatus, setStdFrameBatchStatus] = useState<string | null>(null);
-  const [isStdFrameDragging, setIsStdFrameDragging] = useState(false);
   const [pbFrameBatchStatus, setPbFrameBatchStatus] = useState<string | null>(null);
 
-  const processStdFrameFiles = async (rawFiles: File[]) => {
-    const files = rawFiles.filter(
-      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name)
-    );
-    if (files.length === 0) return;
-
-    if (files.length === 1) {
-      const file = files[0];
-      const dataUrl = await readFileAsDataUrl(file);
-      const analysis = await analyzeFrameImage(dataUrl);
-      setNewStdFrameOverlayUrl(dataUrl);
-      setNewStdFrameFileName(file.name);
-      if (!newStdFrameName.trim()) {
-        setNewStdFrameName(file.name.replace(/\.[^.]+$/, ''));
-      }
-      setNewStdFramePixelSize({
-        width: analysis.pixelWidth,
-        height: analysis.pixelHeight,
-      });
-      setNewStdFrameDetectedSlots(analysis.detectedSlots);
-      setNewStdFramePunchSlots(analysis.punchSlotsOnOpaqueFrame);
-      setStdFrameBatchStatus(null);
-      return;
-    }
-
-    // Nhiều file cùng lúc: phân tích và lưu hàng loạt trong 1 lượt
-    const batchInputs: Parameters<ControlSidebarProps['onAddStandardFrames']>[0] = [];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      setStdFrameBatchStatus(`Đang xử lý ${i + 1}/${files.length} frame...`);
-      const dataUrl = await readFileAsDataUrl(file);
-      const analysis = await analyzeFrameImage(dataUrl);
-      const detected = analysis.detectedSlots[0];
-      batchInputs.push({
-        name: file.name.replace(/\.[^.]+$/, '') || `Frame ${i + 1}`,
-        widthMm: photoWidthMm,
-        heightMm: photoHeightMm,
-        pixelWidth: analysis.pixelWidth,
-        pixelHeight: analysis.pixelHeight,
-        customSlots: detected ? [detected] : undefined,
-        slotArea: detected
-          ? { top: 0, bottom: 0, left: 0, right: 0, gapX: 0, gapY: 0 }
-          : { top: 0.05, bottom: 0.05, left: 0.05, right: 0.05, gapX: 0, gapY: 0 },
-        punchSlotsOnOpaqueFrame: analysis.punchSlotsOnOpaqueFrame,
-        overlayImageUrl: dataUrl,
-      });
-    }
-    onAddStandardFrames(batchInputs);
-    setNewStdFrameName('');
-    setNewStdFrameOverlayUrl('');
-    setNewStdFrameFileName('');
-    setNewStdFramePixelSize(null);
-    setNewStdFrameDetectedSlots([]);
-    setShowAddStdFrame(false);
-    setStdFrameExpanded(true);
-    setStdFrameBatchStatus(`✓ Đã thêm ${batchInputs.length} Frame vào kho`);
-  };
-
-  const handlePickStdFrameFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    if (files.length === 0) return;
-    try {
-      await processStdFrameFiles(files);
-    } finally {
-      e.target.value = '';
-    }
-  };
-
-  const handleSaveNewStdFrame = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newStdFrameName.trim();
-    if (!trimmed || !newStdFrameOverlayUrl) return;
-    const detected = newStdFrameDetectedSlots[0];
-    onAddStandardFrames([
-      {
-        name: trimmed,
-        widthMm: photoWidthMm,
-        heightMm: photoHeightMm,
-        pixelWidth: newStdFramePixelSize?.width,
-        pixelHeight: newStdFramePixelSize?.height,
-        customSlots: detected ? [detected] : undefined,
-        slotArea: detected
-          ? { top: 0, bottom: 0, left: 0, right: 0, gapX: 0, gapY: 0 }
-          : { top: 0.05, bottom: 0.05, left: 0.05, right: 0.05, gapX: 0, gapY: 0 },
-        punchSlotsOnOpaqueFrame: newStdFramePunchSlots,
-        overlayImageUrl: newStdFrameOverlayUrl,
-      },
-    ]);
-    setNewStdFrameName('');
-    setNewStdFrameOverlayUrl('');
-    setNewStdFrameFileName('');
-    setNewStdFramePixelSize(null);
-    setNewStdFrameDetectedSlots([]);
-    setShowAddStdFrame(false);
-    setStdFrameExpanded(true);
-  };
-
-  const inferRowsCols = (pixelWidth: number, pixelHeight: number) => {
-    const ratio = pixelWidth / Math.max(1, pixelHeight);
-    if (ratio < 0.48) return { rows: 4, cols: 1 };
-    if (ratio > 1.2) return { rows: 2, cols: 3 };
-    return { rows: 3, cols: 2 };
-  };
-
-  const handlePickFrameFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []).filter(
-      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name)
-    );
-    if (files.length === 0) return;
-    try {
-      if (files.length === 1) {
-        const file = files[0];
-        const dataUrl = await readFileAsDataUrl(file);
-        const analysis = await analyzeFrameImage(dataUrl);
-        setNewFrameOverlayUrl(dataUrl);
-        setNewFrameFileName(file.name);
-        if (!newFrameName.trim()) {
-          setNewFrameName(file.name.replace(/\.[^.]+$/, ''));
-        }
-        setNewFramePixelSize({
-          width: analysis.pixelWidth,
-          height: analysis.pixelHeight,
-        });
-        setNewFrameWidthMm(analysis.suggestedWidthMm);
-        setNewFrameHeightMm(analysis.suggestedHeightMm);
-        setNewFrameOverlayMode(analysis.overlayMode);
-        setNewFramePunchSlots(analysis.punchSlotsOnOpaqueFrame);
-        setNewFrameDetectedSlots(analysis.detectedSlots);
-        setNewFrameUseDetectedSlots(analysis.detectedSlots.length > 0);
-        if (analysis.detectedSlots.length === 0) {
-          const { rows, cols } = inferRowsCols(analysis.pixelWidth, analysis.pixelHeight);
-          setNewFrameRows(rows);
-          setNewFrameCols(cols);
-        }
-        setPbFrameBatchStatus(null);
-        return;
-      }
-
-      const batchInputs: Parameters<ControlSidebarProps['onAddCustomFrames']>[0] = [];
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        setPbFrameBatchStatus(`Đang nạp ${i + 1}/${files.length} frame...`);
-        const dataUrl = await readFileAsDataUrl(file);
-        const analysis = await analyzeFrameImage(dataUrl);
-        const useDetected = analysis.detectedSlots.length > 0;
-        const { rows, cols } = inferRowsCols(analysis.pixelWidth, analysis.pixelHeight);
-        batchInputs.push({
-          name: file.name.replace(/\.[^.]+$/, '') || `Frame ${i + 1}`,
-          slotPreset: 'custom-grid',
-          widthMm: analysis.suggestedWidthMm,
-          heightMm: analysis.suggestedHeightMm,
-          pixelWidth: analysis.pixelWidth,
-          pixelHeight: analysis.pixelHeight,
-          customSlots: useDetected ? analysis.detectedSlots : undefined,
-          gridRows: rows,
-          gridCols: cols,
-          slotArea: newFrameSlotArea,
-          overlayMode: analysis.overlayMode,
-          punchSlotsOnOpaqueFrame: analysis.punchSlotsOnOpaqueFrame,
-          overlayImageUrl: dataUrl,
-        });
-      }
-      onAddCustomFrames(batchInputs);
-      setNewFrameName('');
-      setNewFrameOverlayUrl('');
-      setNewFrameFileName('');
-      setNewFramePixelSize(null);
-      setNewFrameDetectedSlots([]);
-      setNewFrameUseDetectedSlots(false);
-      setShowAddFrame(false);
-      setPbFrameExpanded(true);
-      setPbFrameBatchStatus(`✓ Đã thêm ${batchInputs.length} Frame Photobooth`);
-    } finally {
-      e.target.value = '';
-    }
-  };
-
-  const handleSaveNewFrame = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newFrameName.trim();
-    if (!trimmed || !newFrameOverlayUrl) return;
-    const useDetected =
-      newFrameUseDetectedSlots && newFrameDetectedSlots.length > 0;
-    const rows = Math.max(1, Math.min(8, Math.round(newFrameRows || 1)));
-    const cols = Math.max(1, Math.min(8, Math.round(newFrameCols || 1)));
-    onAddCustomFrames([
-      {
-        name: trimmed,
-        slotPreset: 'custom-grid',
-        widthMm: Math.max(20, Math.min(300, newFrameWidthMm || 100)),
-        heightMm: Math.max(20, Math.min(300, newFrameHeightMm || 150)),
-        pixelWidth: newFramePixelSize?.width,
-        pixelHeight: newFramePixelSize?.height,
-        customSlots: useDetected ? newFrameDetectedSlots : undefined,
-        gridRows: rows,
-        gridCols: cols,
-        slotArea: newFrameSlotArea,
-        overlayMode: newFrameOverlayMode,
-        punchSlotsOnOpaqueFrame: newFramePunchSlots,
-        overlayImageUrl: newFrameOverlayUrl,
-      },
-    ]);
-    setNewFrameName('');
-    setNewFrameOverlayUrl('');
-    setNewFrameFileName('');
-    setNewFramePixelSize(null);
-    setNewFrameDetectedSlots([]);
-    setNewFrameUseDetectedSlots(false);
-    setNewFramePunchSlots(true);
-    setShowAddFrame(false);
-  };
+  const editingFrame = editingFrameId
+    ? photoboothFrames.find((f) => f.id === editingFrameId) ?? null
+    : null;
 
   const startEditingMaterial = (mat: MaterialConfig) => {
     setShowAddMaterial(false);
@@ -586,12 +373,19 @@ export function ControlSidebar({
   };
 
   return (
-    <aside className="w-full lg:w-[400px] shrink-0 bg-white border-r border-slate-200 flex flex-col lg:h-full lg:overflow-hidden">
+    <>
+    <aside
+      className={
+        isHidden
+          ? 'hidden'
+          : 'w-full lg:w-[400px] shrink-0 bg-white border-r border-slate-200 flex flex-col lg:h-full lg:overflow-hidden'
+      }
+    >
       {/* Header */}
       <div className="p-4 border-b border-slate-200 bg-gradient-to-br from-slate-900 to-slate-800 text-white shrink-0 space-y-3">
         <div className="flex items-center gap-2.5">
-          <div className="p-2 rounded-lg bg-sky-500/20 border border-sky-400/30">
-            <Printer className="w-5 h-5 text-sky-300" />
+          <div className="p-2 rounded-lg bg-slate-800 border border-slate-700">
+            <Printer className="w-5 h-5 text-slate-300" />
           </div>
           <div>
             <h1 className="text-base font-bold tracking-tight">
@@ -601,14 +395,14 @@ export function ControlSidebar({
         </div>
 
         {/* Chuyển đổi 2 mục: In ảnh thường & In ảnh Photobooth */}
-        <div className="grid grid-cols-2 gap-1.5 bg-slate-950/50 p-1 rounded-xl border border-slate-700/70">
+        <div className="grid grid-cols-2 gap-1.5 bg-slate-950/60 p-1 rounded-xl border border-slate-700/80">
           <button
             type="button"
             onClick={() => onAppModeChange('standard')}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg text-xs font-bold transition-all ${
+            className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg text-xs font-bold border transition-all ${
               appMode === 'standard'
-                ? 'bg-sky-500 text-white shadow-sm'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                ? 'bg-sky-600 text-white border-sky-400/70 shadow-sm'
+                : 'bg-slate-800/80 border-slate-600/80 text-slate-200 hover:text-white hover:bg-slate-700'
             }`}
           >
             <ImagePlus className="w-3.5 h-3.5" />
@@ -617,39 +411,56 @@ export function ControlSidebar({
           <button
             type="button"
             onClick={() => onAppModeChange('photobooth')}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg text-xs font-bold transition-all ${
+            className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg text-xs font-bold border transition-all ${
               appMode === 'photobooth'
-                ? 'bg-pink-500 text-white shadow-sm'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                ? 'bg-sky-600 text-white border-sky-400/70 shadow-sm'
+                : 'bg-slate-800/80 border-slate-600/80 text-slate-200 hover:text-white hover:bg-slate-700'
             }`}
           >
             <Camera className="w-3.5 h-3.5" />
             In ảnh Photobooth
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={() => onOpenFrameLibrary('all')}
+          className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/60 text-xs font-semibold text-white transition-colors"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <LayoutGrid className="w-3.5 h-3.5 text-sky-300" />
+            Xem toàn bộ Kho Khung &amp; Frame
+          </span>
+          <span className="px-2 py-0.5 rounded-full bg-sky-600 text-white text-[10px] font-bold">
+            {photoboothFrames.length + standardFrames.length}
+          </span>
+        </button>
       </div>
 
       {/* Scrollable controls */}
-      <div className="p-4 space-y-5 overflow-y-auto flex-1">
-        {/* 0. Nạp ảnh / Thư mục ảnh */}
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <ImagePlus className="w-3.5 h-3.5 text-sky-600" />
-              Nạp ảnh / Thư mục khách
-            </span>
-            {totalUniquePhotos > 0 && (
-              <button
-                type="button"
-                onClick={onClearPhotos}
-                className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 inline-flex items-center gap-1"
-              >
+      <div className="overflow-y-auto flex-1 divide-y divide-slate-200">
+        {/* 0. Nạp ảnh */}
+        <SidebarSection
+          icon={<ImagePlus className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+          title="Nạp ảnh"
+          badge={
+            totalUniquePhotos > 0 ? (
+              <span className="h-5 px-1.5 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-bold inline-flex items-center shrink-0">
+                {totalUniquePhotos}
+              </span>
+            ) : undefined
+          }
+          expanded={uploadExpanded}
+          onToggle={() => setUploadExpanded((v) => !v)}
+          actions={
+            totalUniquePhotos > 0 ? (
+              <SidebarBarActionButton tone="neutral" onClick={onClearPhotos}>
                 <Trash2 className="w-3 h-3" />
-                Xóa hết ({totalUniquePhotos})
-              </button>
-            )}
-          </div>
-
+                Xóa hết
+              </SidebarBarActionButton>
+            ) : undefined
+          }
+        >
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -658,8 +469,8 @@ export function ControlSidebar({
             onDragLeave={() => setIsDraggingOver(false)}
             onDrop={(e) => void handleDrop(e)}
             className={`rounded-xl border-2 border-dashed p-3.5 text-center transition-all ${isDraggingOver
-              ? 'border-sky-500 bg-sky-50'
-              : 'border-slate-300 bg-slate-50/70 hover:border-sky-400'
+              ? 'border-slate-600 bg-slate-100'
+              : 'border-slate-300 bg-slate-50/70 hover:border-slate-400'
               }`}
           >
             <p className="text-xs font-medium text-slate-700">
@@ -672,15 +483,15 @@ export function ControlSidebar({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-white border border-slate-300 hover:border-sky-500 hover:text-sky-700 text-xs font-semibold text-slate-700 shadow-sm"
+                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-white border border-slate-300 hover:border-slate-600 hover:text-slate-700 text-xs font-semibold text-slate-700 shadow-sm"
               >
                 <ImagePlus className="w-3.5 h-3.5" />
-                Chọn nhiều ảnh
+                Chọn ảnh
               </button>
               <button
                 type="button"
                 onClick={() => folderInputRef.current?.click()}
-                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold text-white shadow-sm"
+                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 border border-sky-600 text-xs font-semibold text-white shadow-sm transition-colors"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 Chọn thư mục
@@ -716,22 +527,29 @@ export function ControlSidebar({
               }}
             />
           </div>
-        </section>
+        </SidebarSection>
 
         {/* 1. Chọn vật tư in */}
-        <section className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-sky-600" />
-              1. Vật tư in
-            </label>
-            <button
-              type="button"
+        <SidebarSection
+          icon={<Layers className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+          title="1. Vật tư"
+          badge={
+            !materialExpanded ? (
+              <span className="h-5 px-1.5 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-bold inline-flex items-center truncate max-w-[130px]">
+                {materials.find((m) => m.id === materialId)?.shortName ?? 'Giấy in'}
+              </span>
+            ) : undefined
+          }
+          expanded={materialExpanded}
+          onToggle={() => setMaterialExpanded((v) => !v)}
+          actions={
+            <SidebarBarActionButton
+              tone={showAddMaterial ? 'neutral' : 'solid'}
               onClick={() => {
+                setMaterialExpanded(true);
                 setEditingMatId(null);
                 setShowAddMaterial((v) => !v);
               }}
-              className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-600 hover:text-sky-700"
             >
               {showAddMaterial ? (
                 <>
@@ -741,127 +559,85 @@ export function ControlSidebar({
               ) : (
                 <>
                   <Plus className="w-3 h-3" />
-                  Thêm vật tư
+                  Thêm
                 </>
               )}
-            </button>
-          </div>
-
+            </SidebarBarActionButton>
+          }
+        >
           <div className="grid grid-cols-1 gap-1.5">
             {materials.map((mat) => {
               const active = mat.id === materialId;
               const isEditing = editingMatId === mat.id;
               return (
                 <div key={mat.id} className="space-y-1.5">
-                  <div className="flex items-center gap-1">
+                  <div
+                    className={`rounded-xl border transition-all flex items-center gap-2 px-3 py-1.5 ${
+                      active
+                        ? 'border-sky-600 bg-sky-50/50 ring-2 ring-sky-500/20'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={() => onMaterialChange(mat.id)}
-                      className={`flex-1 min-w-0 text-left px-3 py-2 rounded-xl border transition-all ${active
-                        ? 'border-sky-500 bg-sky-50/70 ring-2 ring-sky-500/15'
-                        : 'border-slate-200 hover:border-slate-300 bg-white'
-                        }`}
+                      className="flex-1 min-w-0 text-left py-0.5"
                     >
                       <span className="text-xs font-bold text-slate-900 truncate block">
                         {mat.shortName}
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        isEditing ? setEditingMatId(null) : startEditingMaterial(mat)
-                      }
-                      title="Sửa vật tư"
-                      className={`p-2 rounded-xl border transition-colors ${
-                        isEditing
-                          ? 'border-sky-500 bg-sky-50 text-sky-700'
-                          : 'border-slate-200 text-slate-400 hover:text-sky-700 hover:border-sky-300 hover:bg-sky-50/60'
-                      }`}
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={materials.length <= 1}
-                      onClick={() => {
-                        if (isEditing) setEditingMatId(null);
-                        onDeleteMaterial(mat.id);
-                      }}
-                      title={
-                        materials.length <= 1
-                          ? 'Cần giữ lại ít nhất 1 vật tư'
-                          : 'Xóa vật tư này'
-                      }
-                      className="p-2 rounded-xl border border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 disabled:opacity-35 disabled:pointer-events-none"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isEditing) setEditingMatId(null);
+                          else startEditingMaterial(mat);
+                        }}
+                        title="Sửa vật tư"
+                        className={`p-1.5 rounded-lg transition-colors ${
+                          isEditing
+                            ? 'bg-slate-200 text-slate-700'
+                            : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                        }`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={materials.length <= 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isEditing) setEditingMatId(null);
+                          onDeleteMaterial(mat.id);
+                        }}
+                        title={
+                          materials.length <= 1
+                            ? 'Cần giữ lại ít nhất 1 vật tư'
+                            : 'Xóa vật tư này'
+                        }
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   {isEditing && (
-                    <form
+                    <MaterialForm
+                      mode="edit"
+                      name={editMatName}
+                      packPriceVnd={editMatPackPrice}
+                      sheetsPerPack={editMatSheetsPerPack}
+                      inkCostPerSheetVnd={editMatInkCost}
+                      onNameChange={setEditMatName}
+                      onPackPriceChange={setEditMatPackPrice}
+                      onSheetsPerPackChange={setEditMatSheetsPerPack}
+                      onInkCostChange={setEditMatInkCost}
+                      onCancel={() => setEditingMatId(null)}
                       onSubmit={handleSaveEditMaterial}
-                      className="bg-slate-50 border border-sky-200 rounded-xl p-2.5 space-y-2"
-                    >
-                      <input
-                        type="text"
-                        required
-                        placeholder="Tên vật tư"
-                        value={editMatName}
-                        onChange={(e) => setEditMatName(e.target.value)}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium focus:border-sky-500 focus:outline-none"
-                      />
-                      <div className="grid grid-cols-3 gap-1.5">
-                        <label className="block">
-                          <span className="text-[10px] text-slate-500">Giá xấp (đ)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            step={500}
-                            value={editMatPackPrice}
-                            onChange={(e) => setEditMatPackPrice(Number(e.target.value))}
-                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-                          />
-                        </label>
-                        <label className="block">
-                          <span className="text-[10px] text-slate-500">Tờ / xấp</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={500}
-                            value={editMatSheetsPerPack}
-                            onChange={(e) => setEditMatSheetsPerPack(Number(e.target.value))}
-                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-                          />
-                        </label>
-                        <label className="block">
-                          <span className="text-[10px] text-slate-500">Mực/tờ (đ)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            step={100}
-                            value={editMatInkCost}
-                            onChange={(e) => setEditMatInkCost(Number(e.target.value))}
-                            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-                          />
-                        </label>
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setEditingMatId(null)}
-                          className="py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold"
-                        >
-                          Hủy
-                        </button>
-                        <button
-                          type="submit"
-                          className="py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold"
-                        >
-                          Lưu thay đổi
-                        </button>
-                      </div>
-                    </form>
+                    />
                   )}
                 </div>
               );
@@ -869,95 +645,38 @@ export function ControlSidebar({
           </div>
 
           {showAddMaterial && (
-            <form
+            <MaterialForm
+              mode="add"
+              name={newMatName}
+              packPriceVnd={newMatPackPrice}
+              sheetsPerPack={newMatSheetsPerPack}
+              inkCostPerSheetVnd={newMatInkCost}
+              onNameChange={setNewMatName}
+              onPackPriceChange={setNewMatPackPrice}
+              onSheetsPerPackChange={setNewMatSheetsPerPack}
+              onInkCostChange={setNewMatInkCost}
               onSubmit={handleSaveNewMaterial}
-              className="bg-slate-50 border border-sky-200 rounded-xl p-3 space-y-2"
-            >
-              <div className="text-xs font-bold text-slate-800">
-                Thêm vật liệu mới
-              </div>
-              <input
-                type="text"
-                required
-                placeholder="Tên vật tư (VD: Giấy lụa mờ 260g)"
-                value={newMatName}
-                onChange={(e) => setNewMatName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-sky-500 focus:outline-none"
-              />
-              <div className="grid grid-cols-3 gap-1.5">
-                <label className="block">
-                  <span className="text-[10px] text-slate-500">Giá xấp (đ)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={500}
-                    value={newMatPackPrice}
-                    onChange={(e) => setNewMatPackPrice(Number(e.target.value))}
-                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[10px] text-slate-500">Tờ / xấp</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={newMatSheetsPerPack}
-                    onChange={(e) => setNewMatSheetsPerPack(Number(e.target.value))}
-                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[10px] text-slate-500">Mực/tờ (đ)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={100}
-                    value={newMatInkCost}
-                    onChange={(e) => setNewMatInkCost(Number(e.target.value))}
-                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-                  />
-                </label>
-              </div>
-              <button
-                type="submit"
-                className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold transition-colors"
-              >
-                Lưu & Chọn vật tư này
-              </button>
-            </form>
+            />
           )}
-        </section>
+        </SidebarSection>
 
         {appMode === 'standard' ? (
           /* 2. Kích thước ảnh chuẩn */
-          <section className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setStdSizeCollapsed((v) => !v)}
-                className="text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 flex items-center gap-1.5"
-              >
-                <Maximize2 className="w-3.5 h-3.5 text-sky-600" />
-                2. Kích thước ảnh
-                {stdSizeCollapsed ? (
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                ) : (
-                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                )}
-              </button>
-              {stdSizeCollapsed && (
-                <button
-                  type="button"
-                  onClick={() => setStdSizeCollapsed(false)}
-                  className="text-[11px] font-bold text-sky-700 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-full"
-                >
-                  {photoWidthMm} × {photoHeightMm} mm
-                </button>
-              )}
-            </div>
-            {!stdSizeCollapsed && (
-              <>
+          <>
+          <SidebarSection
+            icon={<Maximize2 className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+            title="2. Cỡ ảnh"
+            badge={
+              stdSizeCollapsed ? (
+                <span className="h-5 px-1.5 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-bold inline-flex items-center shrink-0">
+                  {photoWidthMm}×{photoHeightMm}mm
+                </span>
+              ) : undefined
+            }
+            expanded={!stdSizeCollapsed}
+            onToggle={() => setStdSizeCollapsed((v) => !v)}
+          >
+            <div className="space-y-2">
                 <div className="grid grid-cols-2 gap-1.5">
                   {SIZE_PRESETS.map((preset) => {
                     const active = presetId === preset.id;
@@ -967,7 +686,7 @@ export function ControlSidebar({
                         type="button"
                         onClick={() => onSelectPreset(preset.id)}
                         className={`px-2.5 py-1.5 rounded-lg border text-left transition-all ${active
-                          ? 'border-sky-500 bg-sky-50 text-sky-900 ring-1 ring-sky-500/20'
+                          ? 'border-sky-600 bg-sky-50/60 text-slate-900 ring-1 ring-sky-500/25'
                           : 'border-slate-200 hover:border-slate-300 text-slate-700'
                           }`}
                       >
@@ -981,46 +700,32 @@ export function ControlSidebar({
                 </div>
 
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 grid grid-cols-2 gap-2">
-                  <label className="block">
-                    <span className="text-[10px] text-slate-500">Rộng tùy chỉnh (mm)</span>
-                    <input
-                      type="number"
-                      min={5}
-                      max={210}
-                      step={1}
-                      value={photoWidthMm}
-                      onChange={(e) => {
-                        const nextW = Math.max(5, Math.min(210, Number(e.target.value) || 5));
-                        onCustomSizeChange(nextW, photoHeightMm);
-                      }}
-                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-900 focus:border-sky-500 focus:outline-none"
-                    />
-                  </label>
-                  <label className="block">
-                    <span className="text-[10px] text-slate-500">Cao tùy chỉnh (mm)</span>
-                    <input
-                      type="number"
-                      min={5}
-                      max={297}
-                      step={1}
-                      value={photoHeightMm}
-                      onChange={(e) => {
-                        const nextH = Math.max(5, Math.min(297, Number(e.target.value) || 5));
-                        onCustomSizeChange(photoWidthMm, nextH);
-                      }}
-                      className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-900 focus:border-sky-500 focus:outline-none"
-                    />
-                  </label>
+                  <NumberField
+                    label="Rộng tùy chỉnh (mm)"
+                    min={5}
+                    max={210}
+                    fallback={5}
+                    value={photoWidthMm}
+                    onChangeValue={(nextW) => onCustomSizeChange(nextW, photoHeightMm)}
+                  />
+                  <NumberField
+                    label="Cao tùy chỉnh (mm)"
+                    min={5}
+                    max={297}
+                    fallback={5}
+                    value={photoHeightMm}
+                    onChangeValue={(nextH) => onCustomSizeChange(photoWidthMm, nextH)}
+                  />
                 </div>
-              </>
-            )}
+            </div>
+          </SidebarSection>
 
             {/* Frame / Khung viền cho ảnh in thường (tự thu gọn khi tắt, tải nhiều frame cùng lúc) */}
             {(() => {
               const selectedStdFrame =
                 standardFrames.find((f) => f.id === selectedStandardFrameId) ??
                 standardFrames[0];
-              const isExpanded = stdFrameExpanded || showAddStdFrame;
+              const isExpanded = stdFrameExpanded;
               const area = selectedStdFrame?.slotArea ?? {
                 top: 0,
                 bottom: 0,
@@ -1042,29 +747,15 @@ export function ControlSidebar({
                 Boolean(selectedStdFrame) && editingStdFrameId === selectedStdFrame?.id;
 
               return (
-                <div className="pt-2 border-t border-slate-100 space-y-2">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setStdFrameExpanded((v) => !v)}
-                      className="text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 flex items-center gap-1 min-w-0"
-                    >
-                      <Frame className="w-3.5 h-3.5 text-sky-600 shrink-0" />
-                      <span className="truncate">Khung Frame</span>
-                      {standardFrames.length > 0 && (
-                        <span className="px-1.5 py-0.2 rounded-full bg-slate-100 text-slate-600 text-[10px] font-bold">
-                          {standardFrames.length}
-                        </span>
-                      )}
-                      {isExpanded ? (
-                        <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      )}
-                    </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
+                <SidebarSection
+                  icon={<Frame className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+                  title="Khung ảnh"
+                  expanded={isExpanded}
+                  onToggle={() => setStdFrameExpanded((v) => !v)}
+                  actions={
+                    <>
+                      <SidebarBarActionButton
+                        tone={standardFrameEnabled ? 'solid' : 'neutral'}
                         onClick={() => {
                           const nextEnabled = !standardFrameEnabled;
                           onToggleStandardFrame(nextEnabled);
@@ -1082,226 +773,38 @@ export function ControlSidebar({
                             ? 'Hãy thêm ít nhất 1 Frame PNG trước'
                             : 'Bật / Tắt ghép Frame lên ảnh'
                         }
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
-                          standardFrameEnabled
-                            ? 'bg-sky-600 text-white border-sky-600'
-                            : 'bg-slate-100 text-slate-600 border-slate-300 hover:bg-slate-200 disabled:opacity-50'
-                        }`}
                       >
-                        {standardFrameEnabled ? 'Đang BẬT' : 'Đang TẮT'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextOpen = !showAddStdFrame;
-                          setShowAddStdFrame(nextOpen);
-                          if (nextOpen) setStdFrameExpanded(true);
-                        }}
-                        className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-sky-600 hover:text-sky-700"
+                        {standardFrameEnabled ? 'Bật' : 'Tắt'}
+                      </SidebarBarActionButton>
+                      <SidebarBarActionButton
+                        tone="neutral"
+                        onClick={() => onOpenFrameLibrary('standard')}
+                        title="Mở trang xem toàn bộ Khung thường"
                       >
-                        {showAddStdFrame ? (
-                          <>
-                            <X className="w-3 h-3" />
-                            Đóng
-                          </>
-                        ) : (
-                          <>
-                            <Plus className="w-3 h-3" />
-                            Thêm
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  <input
-                    ref={stdFrameFileInputRef}
-                    type="file"
-                    multiple
-                    accept="image/png,image/jpeg,image/webp"
-                    className="hidden"
-                    onChange={(e) => void handlePickStdFrameFile(e)}
-                  />
-
+                        Kho
+                      </SidebarBarActionButton>
+                      <SidebarBarActionButton
+                        tone="solid"
+                        onClick={() => setShowAddStdFrame(true)}
+                      >
+                        <Plus className="w-3 h-3" />
+                        Thêm
+                      </SidebarBarActionButton>
+                    </>
+                  }
+                >
                   {stdFrameBatchStatus && (
-                    <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 flex items-center justify-between">
-                      <span>{stdFrameBatchStatus}</span>
-                      <button
-                        type="button"
-                        onClick={() => setStdFrameBatchStatus(null)}
-                        className="text-emerald-600 hover:text-emerald-800"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
+                    <DismissibleBanner
+                      message={stdFrameBatchStatus}
+                      onDismiss={() => setStdFrameBatchStatus(null)}
+                    />
                   )}
 
-                  {/* Trạng thái thu gọn */}
-                  {!isExpanded && (
-                    <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-[11px]">
-                      {standardFrameEnabled && selectedStdFrame ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setStdFrameExpanded(true)}
-                            className="flex items-center gap-2 min-w-0 flex-1 text-left"
-                          >
-                            {selectedStdFrame.overlayImageUrl && (
-                              <img
-                                src={selectedStdFrame.overlayImageUrl}
-                                alt={selectedStdFrame.name}
-                                className="w-5 h-7 object-contain rounded border border-slate-200 bg-white shrink-0"
-                              />
-                            )}
-                            <span className="truncate font-semibold text-slate-800">
-                              {standardFrameAssignMode === 'manual'
-                                ? 'Tự chọn Frame từng ô trên A4'
-                                : standardFrameAssignMode === 'cycle'
-                                ? `Lần lượt ${standardFrames.length} Frame (1→N)`
-                                : `Đang ghép: ${selectedStdFrame.name}`}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setStdFrameExpanded(true)}
-                            className="text-[10px] font-semibold text-sky-600 hover:text-sky-700 shrink-0"
-                          >
-                            Đổi Frame
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <span className="text-slate-500 truncate">
-                            {standardFrames.length === 0
-                              ? 'Chưa có Frame · Đang in ảnh thường'
-                              : `Đã thu gọn · ${standardFrames.length} Frame trong kho`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              standardFrames.length === 0
-                                ? setShowAddStdFrame(true)
-                                : setStdFrameExpanded(true)
-                            }
-                            className="text-[10px] font-semibold text-sky-600 hover:text-sky-700 shrink-0"
-                          >
-                            {standardFrames.length === 0 ? '+ Tải lên' : 'Mở kho'}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Khu vực mở rộng */}
-                  {isExpanded && (
-                    <div className="space-y-2">
-                      {showAddStdFrame && (
-                        <form
-                          onSubmit={handleSaveNewStdFrame}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setIsStdFrameDragging(true);
-                          }}
-                          onDragLeave={(e) => {
-                            e.stopPropagation();
-                            setIsStdFrameDragging(false);
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setIsStdFrameDragging(false);
-                            const dropped = Array.from(e.dataTransfer.files ?? []);
-                            void processStdFrameFiles(dropped);
-                          }}
-                          className={`border rounded-xl p-2.5 space-y-2 transition-colors ${
-                            isStdFrameDragging
-                              ? 'bg-sky-100/80 border-sky-500'
-                              : 'bg-sky-50/70 border-sky-200'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => stdFrameFileInputRef.current?.click()}
-                            className="w-full py-2.5 px-2.5 rounded-lg border border-dashed border-sky-400 bg-white hover:bg-sky-50 text-xs font-semibold text-sky-700 flex flex-col items-center justify-center gap-1"
-                          >
-                            <span className="inline-flex items-center gap-1.5">
-                              <Upload className="w-3.5 h-3.5" />
-                              {newStdFrameFileName
-                                ? `Đã chọn: ${newStdFrameFileName}`
-                                : 'Chọn 1 hoặc nhiều Frame cùng lúc'}
-                            </span>
-                            <span className="text-[10px] font-normal text-slate-500">
-                              Chọn nhiều file PNG/JPG (hoặc kéo thả vào đây) để nạp hàng loạt
-                            </span>
-                          </button>
-
-                          {newStdFrameOverlayUrl && (
-                            <>
-                              <input
-                                type="text"
-                                placeholder="Tên Frame (vd: Frame 6x9 Vintage)"
-                                value={newStdFrameName}
-                                onChange={(e) => setNewStdFrameName(e.target.value)}
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-sky-500 focus:outline-none"
-                                required
-                              />
-                              <div className="space-y-1.5 bg-white border border-sky-100 rounded-lg p-2">
-                                <div className="flex items-center gap-2">
-                                  <img
-                                    src={newStdFrameOverlayUrl}
-                                    alt="Preview frame"
-                                    className="w-10 h-12 object-contain rounded border border-slate-200 bg-slate-50 shrink-0"
-                                  />
-                                  <div className="text-[10px] text-slate-600 leading-relaxed min-w-0">
-                                    {newStdFramePixelSize && (
-                                      <div className="font-semibold text-slate-800">
-                                        {newStdFramePixelSize.width} × {newStdFramePixelSize.height} px
-                                      </div>
-                                    )}
-                                    {newStdFrameDetectedSlots.length > 0 ? (
-                                      <div className="text-emerald-700 font-semibold">
-                                        ✓ Đã tự nhận diện ô ảnh trong suốt trên Frame
-                                      </div>
-                                    ) : (
-                                      <div className="text-amber-700">
-                                        Frame chưa đục lỗ PNG → bật tự đục ô giữa hoặc chỉnh lề
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                                {newStdFrameDetectedSlots.length === 0 && (
-                                  <label className="flex items-center gap-1.5 text-[10px] text-slate-700 cursor-pointer">
-                                    <input
-                                      type="checkbox"
-                                      checked={newStdFramePunchSlots}
-                                      onChange={(e) =>
-                                        setNewStdFramePunchSlots(e.target.checked)
-                                      }
-                                      className="rounded border-slate-300 text-sky-600"
-                                    />
-                                    Tự đục ô trong suốt ở giữa để hiện ảnh bên dưới
-                                  </label>
-                                )}
-                              </div>
-                              <button
-                                type="submit"
-                                disabled={!newStdFrameName.trim()}
-                                className="w-full py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-slate-300 text-white text-xs font-semibold"
-                              >
-                                Lưu Frame vào kho
-                              </button>
-                            </>
-                          )}
-                        </form>
-                      )}
-
+                  <div className="space-y-2">
                       {standardFrames.length === 0 ? (
-                        !showAddStdFrame && (
-                          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
-                            Chưa có Frame cho ảnh thường. Bấm <b>+ Thêm</b> để tải 1 hoặc nhiều khung viền (vd: bộ khung 6×9).
-                          </div>
-                        )
+                        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                          Chưa có Frame cho ảnh thường. Bấm <b>+ Thêm</b> để tải 1 hoặc nhiều khung viền (vd: bộ khung 6×9).
+                        </div>
                       ) : (
                         <>
                           {/* Chế độ áp dụng: 1 Frame chung / Tự chọn từng ô / Lần lượt */}
@@ -1311,10 +814,10 @@ export function ControlSidebar({
                                 <button
                                   type="button"
                                   onClick={() => onChangeStandardFrameAssignMode('single')}
-                                  className={`py-1 px-1 rounded-md transition-colors truncate ${
+                                  className={`py-1 px-1 rounded-md border transition-colors truncate ${
                                     standardFrameAssignMode === 'single'
-                                      ? 'bg-white text-slate-900 shadow-sm'
-                                      : 'text-slate-600 hover:text-slate-900'
+                                      ? 'bg-white border-sky-600 text-sky-700 shadow-sm'
+                                      : 'border-transparent text-slate-600 hover:text-slate-900'
                                   }`}
                                 >
                                   1 Frame chung
@@ -1322,10 +825,10 @@ export function ControlSidebar({
                                 <button
                                   type="button"
                                   onClick={() => onChangeStandardFrameAssignMode('manual')}
-                                  className={`py-1 px-1 rounded-md transition-colors truncate ${
+                                  className={`py-1 px-1 rounded-md border transition-colors truncate ${
                                     standardFrameAssignMode === 'manual'
-                                      ? 'bg-white text-sky-700 shadow-sm'
-                                      : 'text-slate-600 hover:text-slate-900'
+                                      ? 'bg-white border-sky-600 text-sky-700 shadow-sm'
+                                      : 'border-transparent text-slate-600 hover:text-slate-900'
                                   }`}
                                 >
                                   Tự chọn từng ô
@@ -1333,10 +836,10 @@ export function ControlSidebar({
                                 <button
                                   type="button"
                                   onClick={() => onChangeStandardFrameAssignMode('cycle')}
-                                  className={`py-1 px-1 rounded-md transition-colors truncate ${
+                                  className={`py-1 px-1 rounded-md border transition-colors truncate ${
                                     standardFrameAssignMode === 'cycle'
-                                      ? 'bg-white text-sky-700 shadow-sm'
-                                      : 'text-slate-600 hover:text-slate-900'
+                                      ? 'bg-white border-sky-600 text-sky-700 shadow-sm'
+                                      : 'border-transparent text-slate-600 hover:text-slate-900'
                                   }`}
                                 >
                                   Lần lượt 1→N
@@ -1354,7 +857,7 @@ export function ControlSidebar({
                                   <button
                                     type="button"
                                     onClick={onResetStandardCellOverrides}
-                                    className="text-sky-600 hover:text-sky-700 font-semibold shrink-0"
+                                    className="text-slate-700 hover:text-slate-700 font-semibold shrink-0"
                                   >
                                     Đặt lại
                                   </button>
@@ -1380,9 +883,9 @@ export function ControlSidebar({
                                   }}
                                   className={`relative group rounded-xl border transition-all overflow-hidden bg-white cursor-grab active:cursor-grabbing ${
                                     isSelected && standardFrameEnabled
-                                      ? 'border-sky-500 bg-sky-50/70 ring-2 ring-sky-500/20'
+                                      ? 'border-sky-600 bg-sky-50/50 ring-2 ring-sky-500/20'
                                       : isSelected
-                                      ? 'border-sky-300 bg-slate-50'
+                                      ? 'border-sky-400 bg-slate-50'
                                       : 'border-slate-200 hover:border-slate-300'
                                   }`}
                                 >
@@ -1418,7 +921,7 @@ export function ControlSidebar({
                                       onDeleteStandardFrame(frame.id);
                                     }}
                                     title="Xóa frame này"
-                                    className="absolute top-1 right-1 w-4 h-4 rounded-full bg-white/90 border border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-300 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center"
+                                    className="absolute top-1 right-1 w-4 h-4 rounded-full bg-white/90 border border-slate-200 text-slate-400 hover:text-slate-700 hover:border-slate-300 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center"
                                   >
                                     <X className="w-2.5 h-2.5" />
                                   </button>
@@ -1451,8 +954,8 @@ export function ControlSidebar({
                                   title="Chỉnh viền lồng ảnh"
                                   className={`px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 transition-colors ${
                                     isEditingSelected
-                                      ? 'border-sky-500 bg-sky-50 text-sky-700'
-                                      : 'border-slate-200 bg-white text-slate-600 hover:text-sky-600 hover:border-sky-200'
+                                      ? 'border-slate-600 bg-slate-100 text-slate-700'
+                                      : 'border-slate-200 bg-white text-slate-600 hover:text-slate-700 hover:border-slate-200'
                                   }`}
                                 >
                                   <Pencil className="w-3 h-3" />
@@ -1465,16 +968,16 @@ export function ControlSidebar({
                                     onDeleteStandardFrame(selectedStdFrame.id);
                                   }}
                                   title="Xóa frame đang chọn"
-                                  className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-rose-600 hover:border-rose-200"
+                                  className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-slate-700 hover:border-slate-200"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
                               </div>
 
                               {isEditingSelected && (
-                                <div className="bg-sky-50/60 border border-sky-200 rounded-xl p-2.5 space-y-2">
+                                <div className="bg-slate-100/60 border border-slate-200 rounded-xl p-2.5 space-y-2">
                                   <div className="flex items-center justify-between">
-                                    <span className="text-[11px] font-bold text-sky-800">
+                                    <span className="text-[11px] font-bold text-slate-800">
                                       Căn vùng ảnh bên trong: {selectedStdFrame.name}
                                     </span>
                                     <button
@@ -1550,7 +1053,7 @@ export function ControlSidebar({
                                           punchSlotsOnOpaqueFrame: e.target.checked,
                                         })
                                       }
-                                      className="rounded border-slate-300 text-sky-600"
+                                      className="rounded border-slate-300 text-slate-700"
                                     />
                                     Tự đục ô trong suốt ở vùng ảnh (dùng cho Frame JPG/nền kín)
                                   </label>
@@ -1561,348 +1064,228 @@ export function ControlSidebar({
                         </>
                       )}
                     </div>
-                  )}
-                </div>
+                </SidebarSection>
               );
             })()}
-          </section>
+          </>
         ) : (
           /* 2. Chọn Frame Photobooth & Thêm Frame PNG */
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setPbFrameExpanded((v) => !v)}
-                className="text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 flex items-center gap-1.5"
-              >
-                <Frame className="w-3.5 h-3.5 text-pink-600" />
-                2. Chọn Frame Photobooth
-                {photoboothFrames.length > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-pink-50 text-pink-700 text-[10px] font-bold">
-                    {photoboothFrames.length}
-                  </span>
-                )}
-                {pbFrameExpanded ? (
-                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !showAddFrame;
-                  setShowAddFrame(next);
-                  if (next) setPbFrameExpanded(true);
-                }}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-pink-600 hover:text-pink-700"
-              >
-                {showAddFrame ? (
-                  <>
-                    <X className="w-3 h-3" />
-                    Đóng
-                  </>
-                ) : (
-                  <>
-                    <Plus className="w-3 h-3" />
-                    Thêm Frame PNG
-                  </>
-                )}
-              </button>
-            </div>
-
+          <>
+          <SidebarSection
+            icon={<Frame className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+            title="2. Chọn Frame"
+            expanded={pbFrameExpanded}
+            onToggle={() => setPbFrameExpanded((v) => !v)}
+            actions={
+              <>
+                <SidebarBarActionButton
+                  tone="neutral"
+                  onClick={() => onOpenFrameLibrary('photobooth')}
+                  title="Mở trang xem toàn bộ Frame Photobooth"
+                >
+                  Tất cả
+                </SidebarBarActionButton>
+                <SidebarBarActionButton tone="solid" onClick={openAddFramePopup}>
+                  <Plus className="w-3 h-3" />
+                  Thêm
+                </SidebarBarActionButton>
+              </>
+            }
+          >
             {pbFrameBatchStatus && (
-              <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 flex items-center justify-between">
-                <span>{pbFrameBatchStatus}</span>
-                <button
-                  type="button"
-                  onClick={() => setPbFrameBatchStatus(null)}
-                  className="text-emerald-600 hover:text-emerald-800"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
+              <DismissibleBanner
+                message={pbFrameBatchStatus}
+                onDismiss={() => setPbFrameBatchStatus(null)}
+              />
             )}
-
-            {!pbFrameExpanded && !showAddFrame && (() => {
-              const activePb = photoboothFrames.find((f) => f.id === selectedFrameId);
+            {(() => {
+              const trimmedQuery = frameSearchQuery.trim();
+              const displayedFrames = selectFramesForPicker(photoboothFrames, {
+                query: trimmedQuery,
+                usageMap: frameUsageMap,
+                selectedFrameId,
+                limit: 5,
+              });
               return (
-                <button
-                  type="button"
-                  onClick={() => setPbFrameExpanded(true)}
-                  className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/80 hover:bg-slate-100/80 px-2.5 py-1.5 text-[11px]"
-                >
-                  <span className="truncate font-semibold text-slate-700">
-                    {activePb
-                      ? `Đang chọn: ${activePb.name} (${activePb.widthMm}×${activePb.heightMm}mm)`
-                      : `Chưa chọn Frame (${photoboothFrames.length} Frame)`}
-                  </span>
-                  <span className="text-[10px] font-semibold text-pink-600 shrink-0">
-                    Mở danh sách
-                  </span>
-                </button>
-              );
-            })()}
+              <div className="space-y-1.5">
+                {photoboothFrames.length > 0 && (
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={frameSearchQuery}
+                      onChange={(e) => setFrameSearchQuery(e.target.value)}
+                      placeholder="Tìm frame theo tên, cỡ mm, số ô..."
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50/80 focus:bg-white pl-8 pr-7 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none transition-colors"
+                    />
+                    {trimmedQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setFrameSearchQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700"
+                        title="Xóa tìm kiếm"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
 
-            {(pbFrameExpanded || showAddFrame) && (
-            <div className="grid grid-cols-1 gap-1.5 max-h-72 overflow-y-auto pr-0.5">
-              {photoboothFrames.length === 0 && !showAddFrame && (
-                <div className="rounded-xl border border-dashed border-pink-300 bg-pink-50/40 p-3.5 text-center space-y-2">
-                  <p className="text-xs text-slate-600">
-                    Chưa có Frame nào. Hãy tải Frame PNG bạn tự thiết kế lên hệ thống.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowAddFrame(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-bold"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Thêm Frame PNG
-                  </button>
-                </div>
-              )}
-              {photoboothFrames.map((frame) => {
-                const active = frame.id === selectedFrameId;
-                const isEditing = editingFrameId === frame.id;
-                const frameArea = frame.slotArea ?? DEFAULT_SLOT_AREA;
-                const frameRows = frame.gridRows ?? 3;
-                const frameCols = frame.gridCols ?? 2;
-                return (
-                  <div key={frame.id} className="space-y-1.5">
-                    <div className="flex items-center gap-1">
+                <div className="grid grid-cols-1 gap-1.5 max-h-72 overflow-y-auto pr-0.5">
+                  {photoboothFrames.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3.5 text-center space-y-2">
+                      <p className="text-xs text-slate-600">
+                        Chưa có Frame nào. Hãy tải Frame PNG bạn tự thiết kế lên hệ thống.
+                      </p>
                       <button
                         type="button"
-                        onClick={() => onSelectFrame(frame.id)}
-                        className={`flex-1 min-w-0 text-left px-3 py-2 rounded-xl border transition-all flex items-center gap-2.5 ${
-                          active
-                            ? 'border-pink-500 bg-pink-50/70 ring-2 ring-pink-500/15'
-                            : 'border-slate-200 hover:border-slate-300 bg-white'
-                        }`}
+                        onClick={openAddFramePopup}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-600 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold transition-colors"
                       >
-                        {frame.overlayImageUrl ? (
-                          <img
-                            src={frame.overlayImageUrl}
-                            alt={frame.name}
-                            className="w-7 h-9 object-contain rounded border border-slate-200 bg-slate-50 shrink-0"
-                          />
-                        ) : (
-                          <span
-                            className="w-7 h-9 rounded border shrink-0"
-                            style={{
-                              backgroundColor: frame.backgroundColor,
-                              borderColor: frame.accentColor || '#CBD5E1',
-                            }}
-                          />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-bold text-slate-900 truncate">
-                            {frame.name}
-                          </div>
-                          <div className="text-[10px] text-slate-500">
-                            {frame.widthMm} × {frame.heightMm} mm · {frame.slotCount} ô ảnh
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectFrame(frame.id);
-                          setEditingFrameId(isEditing ? null : frame.id);
-                        }}
-                        title="Căn chỉnh ô ảnh trên Frame"
-                        className={`p-2 rounded-xl border transition-colors ${
-                          isEditing
-                            ? 'border-pink-500 bg-pink-50 text-pink-600'
-                            : 'border-slate-200 text-slate-500 hover:text-pink-600 hover:border-pink-200 hover:bg-pink-50'
-                        }`}
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (isEditing) setEditingFrameId(null);
-                          onDeleteCustomFrame(frame.id);
-                        }}
-                        title="Xóa frame này"
-                        className="p-2 rounded-xl border border-slate-200 text-slate-400 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Plus className="w-3.5 h-3.5" />
+                        Thêm Frame
                       </button>
                     </div>
-
-                    {isEditing && (
-                      <div className="bg-pink-50/50 border border-pink-200 rounded-xl p-2.5 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-bold text-pink-800">
-                            Căn ô ảnh trực tiếp trên Frame
-                          </span>
+                  ) : displayedFrames.length === 0 ? (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-center space-y-1.5">
+                      <p className="text-xs text-slate-600">
+                        Không tìm thấy Frame nào khớp với &ldquo;{trimmedQuery}&rdquo;
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setFrameSearchQuery('')}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
+                      >
+                        Xóa tìm kiếm
+                      </button>
+                    </div>
+                  ) : (
+                    displayedFrames.map((frame) => {
+                      const active = frame.id === selectedFrameId;
+                      const isEditing = editingFrameId === frame.id && showAddFrame;
+                      return (
+                        <div
+                          key={frame.id}
+                          className={`rounded-xl border transition-all flex items-center gap-2 px-2.5 py-2 ${
+                            active
+                              ? 'border-sky-600 bg-sky-50/50 ring-2 ring-sky-500/20'
+                              : 'border-slate-200 hover:border-slate-300 bg-white'
+                          }`}
+                        >
                           <button
                             type="button"
-                            onClick={() => setEditingFrameId(null)}
-                            className="text-[10px] font-semibold text-slate-500 hover:text-slate-700"
+                            onClick={() => onSelectFrame(frame.id)}
+                            className="flex-1 min-w-0 text-left flex items-center gap-2.5"
                           >
-                            Xong
+                            {frame.overlayImageUrl ? (
+                              <img
+                                src={frame.overlayImageUrl}
+                                alt={frame.name}
+                                className="w-7 h-9 object-contain rounded border border-slate-200 bg-slate-50 shrink-0"
+                              />
+                            ) : (
+                              <span
+                                className="w-7 h-9 rounded border shrink-0"
+                                style={{
+                                  backgroundColor: frame.backgroundColor,
+                                  borderColor: frame.accentColor || '#CBD5E1',
+                                }}
+                              />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-bold text-slate-900 truncate">
+                                {frame.name}
+                              </div>
+                              <div className="text-[10px] text-slate-500 flex items-center gap-1 flex-wrap">
+                                <span>
+                                  {frame.widthMm} × {frame.heightMm} mm · {frame.slotCount} ô ảnh
+                                </span>
+                                {(frame.slotsLocked || (frame.customSlots && frame.customSlots.length > 0)) && (
+                                  <span className="inline-flex items-center gap-0.5 text-slate-700 font-semibold">
+                                    · <Lock className="w-2.5 h-2.5" /> Đã khóa
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditFramePopup(frame);
+                              }}
+                              title="Sửa Frame (mở cửa sổ chi tiết)"
+                              className={`p-1.5 rounded-lg transition-colors ${
+                                isEditing
+                                  ? 'bg-slate-200 text-slate-700'
+                                  : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200/70'
+                              }`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (editingFrameId === frame.id) closeFramePopup();
+                                onDeleteCustomFrame(frame.id);
+                              }}
+                              title="Xóa frame này"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-
-                        <FrameGridControls
-                          widthMm={frame.widthMm}
-                          heightMm={frame.heightMm}
-                          rows={frameRows}
-                          cols={frameCols}
-                          punchSlotsOnOpaqueFrame={Boolean(frame.punchSlotsOnOpaqueFrame)}
-                          slotArea={frameArea}
-                          hasDetectedCustomSlots={Boolean(
-                            frame.customSlots && frame.customSlots.length > 0
-                          )}
-                          onChange={(patch) => {
-                            const nextRows = patch.rows ?? frameRows;
-                            const nextCols = patch.cols ?? frameCols;
-                            const nextArea = patch.slotArea ?? frameArea;
-                            const switchingFromDetected =
-                              patch.rows !== undefined ||
-                              patch.cols !== undefined ||
-                              patch.slotArea !== undefined;
-                            onUpdateCustomFrame(frame.id, {
-                              ...(patch.widthMm !== undefined ? { widthMm: patch.widthMm } : {}),
-                              ...(patch.heightMm !== undefined ? { heightMm: patch.heightMm } : {}),
-                              ...(patch.punchSlotsOnOpaqueFrame !== undefined
-                                ? { punchSlotsOnOpaqueFrame: patch.punchSlotsOnOpaqueFrame }
-                                : {}),
-                              ...(switchingFromDetected
-                                ? {
-                                    slotPreset: 'custom-grid',
-                                    customSlots: undefined,
-                                    gridRows: nextRows,
-                                    gridCols: nextCols,
-                                    slotArea: nextArea,
-                                    slotCount: nextRows * nextCols,
-                                  }
-                                : {}),
-                            });
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            )}
-
-            {showAddFrame && (
-              <form
-                onSubmit={handleSaveNewFrame}
-                className="bg-pink-50/60 border border-pink-200 rounded-xl p-3 space-y-2.5"
-              >
-                <div className="text-xs font-bold text-slate-800">
-                  Thêm Frame ảnh tự thiết kế
+                      );
+                    })
+                  )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => frameFileInputRef.current?.click()}
-                  className="w-full flex flex-col items-center justify-center gap-0.5 px-3 py-2 rounded-lg border border-dashed border-pink-400 bg-white hover:bg-pink-50 text-xs font-semibold text-pink-700"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <Upload className="w-3.5 h-3.5" />
-                    {newFrameFileName || 'Chọn 1 hoặc nhiều Frame (PNG / JPG)...'}
-                  </span>
-                  <span className="text-[10px] font-normal text-slate-500">
-                    Chọn nhiều file để tải hàng loạt cùng lúc
-                  </span>
-                </button>
-                <input
-                  ref={frameFileInputRef}
-                  type="file"
-                  multiple
-                  accept="image/png,image/webp,image/*"
-                  className="hidden"
-                  onChange={(e) => void handlePickFrameFile(e)}
-                />
-
-                {newFramePixelSize && (
-                  <div className="rounded-lg bg-white border border-pink-200 px-2.5 py-1.5 text-[10px] text-slate-700 space-y-1">
-                    <div>
-                      Ảnh gốc: <strong>{newFramePixelSize.width} × {newFramePixelSize.height} px</strong> · Đề xuất:{' '}
-                      <strong>{newFrameWidthMm} × {newFrameHeightMm} mm</strong>
-                    </div>
-                    {newFrameDetectedSlots.length > 0 ? (
-                      <label className="flex items-center gap-1.5 text-emerald-700 font-semibold cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={newFrameUseDetectedSlots}
-                          onChange={(e) => setNewFrameUseDetectedSlots(e.target.checked)}
-                          className="accent-emerald-600"
-                        />
-                        Đã tự nhận diện {newFrameDetectedSlots.length} ô trong suốt trên PNG
-                      </label>
-                    ) : (
-                      <div className="text-sky-700">
-                        Frame sẽ đặt ở lớp trên cùng · ảnh nằm ở lớp dưới. Sau khi lưu bạn có thể bấm <strong>Kéo chỉnh ô trên Frame</strong> để kéo từng ô vào đúng vị trí.
-                      </div>
-                    )}
+                {!trimmedQuery && photoboothFrames.length > 5 && (
+                  <div className="flex items-center justify-between gap-2 px-1 pt-0.5 text-[10px] text-slate-500">
+                    <span>
+                      Top {displayedFrames.length}/{photoboothFrames.length} frame dùng gần đây nhiều nhất
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenFrameLibrary('photobooth')}
+                      className="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:border-slate-300 text-slate-700 font-semibold shrink-0"
+                    >
+                      Mở kho ({photoboothFrames.length})
+                    </button>
                   </div>
                 )}
+              </div>
+              );
+            })()}
+          </SidebarSection>
 
-                <input
-                  type="text"
-                  required
-                  placeholder="Tên frame (VD: DALAT 2026)"
-                  value={newFrameName}
-                  onChange={(e) => setNewFrameName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-pink-500 focus:outline-none"
-                />
-
-                <FrameGridControls
-                  widthMm={newFrameWidthMm}
-                  heightMm={newFrameHeightMm}
-                  rows={newFrameRows}
-                  cols={newFrameCols}
-                  punchSlotsOnOpaqueFrame={newFramePunchSlots}
-                  slotArea={newFrameSlotArea}
-                  hasDetectedCustomSlots={
-                    newFrameUseDetectedSlots && newFrameDetectedSlots.length > 0
-                  }
-                  onChange={(patch) => {
-                    if (patch.widthMm !== undefined) setNewFrameWidthMm(patch.widthMm);
-                    if (patch.heightMm !== undefined) setNewFrameHeightMm(patch.heightMm);
-                    if (patch.punchSlotsOnOpaqueFrame !== undefined) {
-                      setNewFramePunchSlots(patch.punchSlotsOnOpaqueFrame);
-                    }
-                    if (
-                      patch.rows !== undefined ||
-                      patch.cols !== undefined ||
-                      patch.slotArea !== undefined
-                    ) {
-                      setNewFrameUseDetectedSlots(false);
-                    }
-                    if (patch.rows !== undefined) setNewFrameRows(patch.rows);
-                    if (patch.cols !== undefined) setNewFrameCols(patch.cols);
-                    if (patch.slotArea !== undefined) setNewFrameSlotArea(patch.slotArea);
-                  }}
-                />
-
-                <button
-                  type="submit"
-                  disabled={!newFrameOverlayUrl}
-                  className="w-full py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 disabled:bg-slate-300 text-white text-xs font-bold transition-colors"
-                >
-                  Lưu & Dùng Frame này
-                </button>
-              </form>
-            )}
-
+          <SidebarSection
+            icon={<Printer className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+            title="Chế độ in"
+            badge={
+              !pbModeExpanded ? (
+                <span className="h-5 px-1.5 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-bold inline-flex items-center shrink-0">
+                  {photoboothPrintMode === 'single'
+                    ? `1 mẫu ×${photoboothCopiesPerCard}`
+                    : `Phối ${photoboothCardSpecs.length} tấm`}
+                </span>
+              ) : undefined
+            }
+            expanded={pbModeExpanded}
+            onToggle={() => setPbModeExpanded((v) => !v)}
+          >
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2.5">
               <div className="grid grid-cols-2 gap-1 bg-slate-200/70 p-0.5 rounded-lg text-[11px] font-bold">
                 <button
                   type="button"
                   onClick={() => onPhotoboothPrintModeChange('single')}
-                  className={`py-1 px-2 rounded-md transition-colors ${
+                  className={`py-1 px-2 rounded-md border transition-colors ${
                     photoboothPrintMode === 'single'
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white border-sky-600 text-sky-700 shadow-sm'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   1 mẫu (nhanh)
@@ -1910,10 +1293,10 @@ export function ControlSidebar({
                 <button
                   type="button"
                   onClick={() => onPhotoboothPrintModeChange('multi')}
-                  className={`py-1 px-2 rounded-md transition-colors ${
+                  className={`py-1 px-2 rounded-md border transition-colors ${
                     photoboothPrintMode === 'multi'
-                      ? 'bg-pink-600 text-white shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white border-sky-600 text-sky-700 shadow-sm'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   Phối nhiều mẫu & ảnh
@@ -1951,7 +1334,7 @@ export function ControlSidebar({
                       type="button"
                       onClick={onAddCardSpec}
                       disabled={photoboothFrames.length === 0}
-                      className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 disabled:bg-slate-300 text-white text-[11px] font-bold"
+                      className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-slate-300 text-white text-[11px] font-bold transition-colors"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       Thêm tấm mới
@@ -2034,7 +1417,7 @@ export function ControlSidebar({
                                 <button
                                   type="button"
                                   onClick={() => onDeleteCardSpec(spec.id)}
-                                  className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                  className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100"
                                   title="Xóa tấm này"
                                 >
                                   <Trash2 className="w-3 h-3" />
@@ -2065,7 +1448,7 @@ export function ControlSidebar({
                                 setPendingSpecUploadId(spec.id);
                                 cardSpecFileInputRef.current?.click();
                               }}
-                              className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border border-pink-300 bg-pink-50 hover:bg-pink-100 text-pink-700 text-[10px] font-bold"
+                              className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold"
                               title="Chọn riêng bộ ảnh mới từ máy cho tấm này"
                             >
                               <Upload className="w-3 h-3" />
@@ -2073,7 +1456,7 @@ export function ControlSidebar({
                             </button>
                           </div>
                           {assignedCount > 0 && (
-                            <div className="text-[10px] text-emerald-700 font-medium">
+                            <div className="text-[10px] text-slate-700 font-medium">
                               Đang dùng {assignedCount} ảnh riêng cho tấm này
                             </div>
                           )}
@@ -2084,22 +1467,30 @@ export function ControlSidebar({
                 </div>
               )}
             </div>
-          </section>
+          </SidebarSection>
+          </>
         )}
 
         {/* 3. Khe hở cắt, lề an toàn & xoay chiều (dành cho dàn trang A4) */}
         {(appMode === 'standard' || photoboothViewMode === 'a4') && (
-          <section className="space-y-2">
-            <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <Scissors className="w-3.5 h-3.5 text-sky-600" />
-              3. Khe hở cắt & Xoay chiều
-            </label>
-
+          <SidebarSection
+            icon={<Scissors className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+            title="3. Cắt & Xoay"
+            badge={
+              !layoutCutExpanded ? (
+                <span className="h-5 px-1.5 rounded bg-white border border-slate-300 text-slate-700 text-[10px] font-bold inline-flex items-center shrink-0">
+                  {gutterMm.toFixed(1)}mm · lề {safeMarginMm}mm
+                </span>
+              ) : undefined
+            }
+            expanded={layoutCutExpanded}
+            onToggle={() => setLayoutCutExpanded((v) => !v)}
+          >
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
               <div>
                 <div className="flex items-center justify-between text-xs mb-1">
                   <span className="font-medium text-slate-700">Khe hở cắt (Gutter)</span>
-                  <span className="font-bold text-sky-700">{gutterMm.toFixed(1)} mm</span>
+                  <span className="font-bold text-slate-700">{gutterMm.toFixed(1)} mm</span>
                 </div>
                 <input
                   type="range"
@@ -2127,7 +1518,7 @@ export function ControlSidebar({
                   step={1}
                   value={safeMarginMm}
                   onChange={(e) => onSafeMarginChange(Number(e.target.value))}
-                  className="w-full accent-slate-700 cursor-pointer"
+                  className="w-full accent-sky-600 cursor-pointer"
                 />
               </div>
 
@@ -2145,7 +1536,7 @@ export function ControlSidebar({
                         type="button"
                         onClick={() => onOrientationChange(opt.value)}
                         className={`px-1.5 py-1.5 rounded-lg text-[10px] font-medium border transition-colors ${active
-                          ? 'bg-slate-900 text-white border-slate-900'
+                          ? 'bg-sky-50 text-sky-900 border-sky-600 ring-1 ring-sky-500/20 font-semibold'
                           : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                           }`}
                       >
@@ -2175,7 +1566,7 @@ export function ControlSidebar({
                   return (
                     <div className="pt-2 border-t border-slate-200 space-y-1.5">
                       {layout.perSheet > 0 && (
-                        <div className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[10px] font-semibold text-emerald-800">
+                        <div className="px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-800">
                           Đang xếp{' '}
                           <strong>{layout.perSheet} tấm / tờ A4</strong> (
                           {layout.isMixedOrientation
@@ -2194,7 +1585,7 @@ export function ControlSidebar({
                             onGutterChange(Math.min(gutterMm, 2));
                             onOrientationChange('auto');
                           }}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-[10px] font-bold transition-colors text-center"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-800 text-white text-[10px] font-bold transition-colors text-center"
                         >
                           Tối ưu lề ({Math.min(safeMarginMm, 3)}mm) & khe (
                           {Math.min(gutterMm, 2)}mm) → Xếp được{' '}
@@ -2215,7 +1606,7 @@ export function ControlSidebar({
                       type="button"
                       onClick={() => onFitModeChange('contain')}
                       className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${fitMode === 'contain'
-                        ? 'bg-sky-600 text-white border-sky-600'
+                        ? 'bg-sky-50 text-sky-900 border-sky-600 ring-1 ring-sky-500/20'
                         : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                         }`}
                     >
@@ -2225,7 +1616,7 @@ export function ControlSidebar({
                       type="button"
                       onClick={() => onFitModeChange('cover')}
                       className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${fitMode === 'cover'
-                        ? 'bg-sky-600 text-white border-sky-600'
+                        ? 'bg-sky-50 text-sky-900 border-sky-600 ring-1 ring-sky-500/20'
                         : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
                         }`}
                     >
@@ -2238,7 +1629,7 @@ export function ControlSidebar({
                       <span className="font-medium text-slate-700">
                         Chừa viền trắng trong ô
                       </span>
-                      <span className="font-bold text-sky-700">
+                      <span className="font-bold text-slate-700">
                         {innerPaddingMm.toFixed(1)} mm
                       </span>
                     </div>
@@ -2255,26 +1646,38 @@ export function ControlSidebar({
                 </div>
               )}
             </div>
-          </section>
+          </SidebarSection>
         )}
 
         {(appMode === 'standard' || photoboothViewMode === 'a4') &&
           layout.perSheet === 0 && (
-            <section className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-medium text-rose-700">
+            <section className="bg-slate-100 px-3.5 py-2.5 text-xs font-medium text-slate-700">
               Kích thước vượt quá vùng in an toàn ({layout.printableWidthMm} × {layout.printableHeightMm} mm).
             </section>
           )}
 
         {/* Ảnh tặng khách lấp vùng giấy thừa (Photobooth A4) */}
         {appMode === 'photobooth' && photoboothViewMode === 'a4' && (
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <Gift className="w-3.5 h-3.5 text-emerald-600" />
-                Tận dụng giấy thừa · Ảnh tặng khách
-              </span>
-            </div>
-            <div className="bg-emerald-50/50 border border-emerald-200 rounded-xl p-3 space-y-2">
+          <SidebarSection
+            icon={<Gift className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+            title="Ảnh tặng"
+            badge={
+              !giftExpanded ? (
+                <span
+                  className={`h-5 px-1.5 rounded border text-[10px] font-bold inline-flex items-center shrink-0 ${
+                    giftConfig.enabled
+                      ? 'bg-slate-100 border-slate-200 text-slate-700'
+                      : 'bg-white border-slate-300 text-slate-600'
+                  }`}
+                >
+                  {giftConfig.enabled ? 'Bật' : 'Tắt'}
+                </span>
+              ) : undefined
+            }
+            expanded={giftExpanded}
+            onToggle={() => setGiftExpanded((v) => !v)}
+          >
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
               <label className="flex items-center justify-between text-xs cursor-pointer">
                 <span className="font-semibold text-slate-800">
                   Tự chèn ảnh tặng vào chỗ trống
@@ -2288,14 +1691,14 @@ export function ControlSidebar({
                       enabled: e.target.checked,
                     })
                   }
-                  className="accent-emerald-600"
+                  className="accent-sky-600"
                 />
               </label>
 
               {giftConfig.enabled && (
-                <div className="space-y-2 pt-2 border-t border-emerald-200/80 text-xs">
+                <div className="space-y-2 pt-2 border-t border-slate-200 text-xs">
                   {largestFreeRectMm && (
-                    <div className="text-[10px] font-medium text-emerald-800 bg-white/80 border border-emerald-200 rounded-md px-2 py-1">
+                    <div className="text-[10px] font-medium text-slate-800 bg-white/80 border border-slate-200 rounded-md px-2 py-1">
                       Khuôn trống lớn nhất còn lại:{' '}
                       <strong>
                         {Math.round(largestFreeRectMm.width)} ×{' '}
@@ -2391,7 +1794,7 @@ export function ControlSidebar({
                     <button
                       type="button"
                       onClick={() => giftFileInputRef.current?.click()}
-                      className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-emerald-400 bg-white hover:bg-emerald-50 text-emerald-700 text-[11px] font-bold"
+                      className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-slate-400 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold"
                     >
                       <Upload className="w-3 h-3" />
                       {giftPhotosCount > 0
@@ -2402,7 +1805,7 @@ export function ControlSidebar({
                       <button
                         type="button"
                         onClick={onClearGiftPhotos}
-                        className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-rose-600"
+                        className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-slate-700"
                         title="Xóa ảnh tặng riêng"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -2441,7 +1844,7 @@ export function ControlSidebar({
                               e.dataTransfer.effectAllowed = 'copy';
                             }}
                             title={`Kéo "${gp.name}" thả vào khuôn trống trên A4`}
-                            className="aspect-square rounded border border-emerald-300 bg-white overflow-hidden cursor-grab active:cursor-grabbing hover:ring-2 hover:ring-emerald-500"
+                            className="aspect-square rounded border border-slate-300 bg-white overflow-hidden cursor-grab active:cursor-grabbing hover:ring-2 hover:ring-slate-600"
                           >
                             <img
                               src={gp.activeUrl}
@@ -2455,7 +1858,7 @@ export function ControlSidebar({
                   )}
 
                   <div className="flex items-center justify-between gap-2">
-                    <div className="text-[10px] font-semibold text-emerald-800">
+                    <div className="text-[10px] font-semibold text-slate-800">
                       {giftPlacedCountOnActiveSheet > 0
                         ? `Đang có ${giftPlacedCountOnActiveSheet} ảnh tặng trên tờ này (kéo trực tiếp trên A4 để di chuyển / chỉnh cỡ).`
                         : 'Kéo ảnh từ trên hoặc từ máy tính thả vào ô trống trên tờ A4.'}
@@ -2464,7 +1867,7 @@ export function ControlSidebar({
                       <button
                         type="button"
                         onClick={onResetManualGiftsForActiveSheet}
-                        className="shrink-0 px-2 py-1 rounded bg-white border border-emerald-300 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100"
+                        className="shrink-0 px-2 py-1 rounded bg-white border border-slate-300 text-[10px] font-bold text-slate-800 hover:bg-slate-200"
                       >
                         Tự lấp lại
                       </button>
@@ -2473,16 +1876,19 @@ export function ControlSidebar({
                 </div>
               )}
             </div>
-          </section>
+          </SidebarSection>
         )}
 
         {/* Tùy chọn hiển thị */}
-        <section className="space-y-1.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-sky-600" />
-            Hiển thị kiểm tra
-          </div>
-          <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs cursor-pointer hover:bg-slate-50">
+        <SidebarSection
+          icon={<SlidersHorizontal className="w-3.5 h-3.5 text-slate-700 shrink-0" />}
+          title="Hiển thị"
+          expanded={previewChecksExpanded}
+          onToggle={() => setPreviewChecksExpanded((v) => !v)}
+          bodyClassName="space-y-1.5"
+        >
+          <div className="space-y-1.5">
+          <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs cursor-pointer hover:bg-slate-50">
             <span>Đường line kép chạm mép (#9E9E9E)</span>
             <input
               type="checkbox"
@@ -2496,7 +1902,7 @@ export function ControlSidebar({
               className="accent-sky-600"
             />
           </label>
-          <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs cursor-pointer hover:bg-slate-50">
+          <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs cursor-pointer hover:bg-slate-50">
             <span>Khung lề an toàn ({safeMarginMm} mm)</span>
             <input
               type="checkbox"
@@ -2510,7 +1916,7 @@ export function ControlSidebar({
               className="accent-sky-600"
             />
           </label>
-          <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs cursor-pointer hover:bg-slate-50">
+          <label className="flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs cursor-pointer hover:bg-slate-50">
             <span>Nhãn ô & cảnh báo DPI</span>
             <input
               type="checkbox"
@@ -2524,7 +1930,8 @@ export function ControlSidebar({
               className="accent-sky-600"
             />
           </label>
-        </section>
+          </div>
+        </SidebarSection>
       </div>
 
       {/* Footer Export PDF button */}
@@ -2551,156 +1958,26 @@ export function ControlSidebar({
         </button>
       </div>
     </aside>
-  );
-}
 
-interface FrameGridControlsProps {
-  widthMm: number;
-  heightMm: number;
-  rows: number;
-  cols: number;
-  punchSlotsOnOpaqueFrame: boolean;
-  slotArea: PhotoboothSlotArea;
-  hasDetectedCustomSlots: boolean;
-  onChange: (patch: {
-    widthMm?: number;
-    heightMm?: number;
-    rows?: number;
-    cols?: number;
-    punchSlotsOnOpaqueFrame?: boolean;
-    slotArea?: PhotoboothSlotArea;
-  }) => void;
-}
+    <PhotoboothFrameModal
+      isOpen={showAddFrame}
+      editingFrame={editingFrame}
+      onClose={closeFramePopup}
+      onAddFrames={onAddCustomFrames}
+      onUpdateFrame={onUpdateCustomFrame}
+      onBatchStatus={setPbFrameBatchStatus}
+      onBatchCompleted={() => setPbFrameExpanded(true)}
+    />
 
-function FrameGridControls({
-  widthMm,
-  heightMm,
-  rows,
-  cols,
-  punchSlotsOnOpaqueFrame,
-  slotArea,
-  hasDetectedCustomSlots,
-  onChange,
-}: FrameGridControlsProps) {
-  const pct = (v: number) => `${Math.round(v * 100)}%`;
-  return (
-    <div className="space-y-2 text-[11px]">
-      <div className="grid grid-cols-2 gap-1.5">
-        <label className="block">
-          <span className="text-[10px] text-slate-500">Rộng frame (mm)</span>
-          <input
-            type="number"
-            min={20}
-            max={300}
-            value={widthMm}
-            onChange={(e) =>
-              onChange({ widthMm: Math.max(20, Math.min(300, Number(e.target.value) || 20)) })
-            }
-            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-          />
-        </label>
-        <label className="block">
-          <span className="text-[10px] text-slate-500">Cao frame (mm)</span>
-          <input
-            type="number"
-            min={20}
-            max={300}
-            value={heightMm}
-            onChange={(e) =>
-              onChange({ heightMm: Math.max(20, Math.min(300, Number(e.target.value) || 20)) })
-            }
-            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-          />
-        </label>
-      </div>
-
-      <div>
-        <div className="px-2 py-1.5 rounded-lg bg-pink-50 border border-pink-200 text-[10px] font-semibold text-pink-800">
-          Thứ tự lớp: Frame luôn ở lớp trên cùng · Ảnh ở lớp dưới
-        </div>
-        <label className="mt-1.5 flex items-center gap-1.5 text-[10px] text-slate-700 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={punchSlotsOnOpaqueFrame}
-            onChange={(e) =>
-              onChange({ punchSlotsOnOpaqueFrame: e.target.checked })
-            }
-            className="accent-pink-600"
-          />
-          Tự đục ô trong suốt (khi Frame có nền ô sẵn)
-        </label>
-      </div>
-
-      <div className="grid grid-cols-2 gap-1.5">
-        <label className="block">
-          <span className="text-[10px] text-slate-500">Số hàng ô ảnh</span>
-          <input
-            type="number"
-            min={1}
-            max={8}
-            value={rows}
-            onChange={(e) =>
-              onChange({ rows: Math.max(1, Math.min(8, Math.round(Number(e.target.value) || 1))) })
-            }
-            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-          />
-        </label>
-        <label className="block">
-          <span className="text-[10px] text-slate-500">Số cột ô ảnh</span>
-          <input
-            type="number"
-            min={1}
-            max={8}
-            value={cols}
-            onChange={(e) =>
-              onChange({ cols: Math.max(1, Math.min(8, Math.round(Number(e.target.value) || 1))) })
-            }
-            className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold"
-          />
-        </label>
-      </div>
-
-      {hasDetectedCustomSlots && (
-        <div className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-1">
-          Đang dùng tọa độ lỗ trong suốt tự động. Kéo thanh bên dưới nếu muốn chia lại lưới {rows}×{cols}.
-        </div>
-      )}
-
-      <div className="space-y-1 pt-1 border-t border-pink-200/70">
-        {(
-          [
-            ['top', 'Lề trên (tiêu đề)', 0, 0.45],
-            ['bottom', 'Lề dưới (chân trang)', 0, 0.45],
-            ['left', 'Lề trái', 0, 0.25],
-            ['right', 'Lề phải', 0, 0.25],
-            ['gapX', 'Khoảng cách ngang', 0, 0.2],
-            ['gapY', 'Khoảng cách dọc', 0, 0.2],
-          ] as const
-        ).map(([key, label, min, max]) => (
-          <label key={key} className="flex items-center gap-2">
-            <span className="w-28 shrink-0 text-[10px] text-slate-600">{label}</span>
-            <input
-              type="range"
-              min={min}
-              max={max}
-              step={0.01}
-              value={slotArea[key]}
-              onChange={(e) =>
-                onChange({
-                  slotArea: {
-                    ...slotArea,
-                    [key]: Number(e.target.value),
-                  },
-                })
-              }
-              className="flex-1 accent-pink-600 cursor-pointer"
-            />
-            <span className="w-8 text-right text-[10px] font-bold text-slate-700">
-              {pct(slotArea[key])}
-            </span>
-          </label>
-        ))}
-      </div>
-    </div>
+    <StandardFrameModal
+      isOpen={showAddStdFrame}
+      defaultWidthMm={photoWidthMm}
+      defaultHeightMm={photoHeightMm}
+      onClose={() => setShowAddStdFrame(false)}
+      onAddFrames={onAddStandardFrames}
+      onBatchStatus={setStdFrameBatchStatus}
+      onBatchCompleted={() => setStdFrameExpanded(true)}
+    />
+    </>
   );
 }

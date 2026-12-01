@@ -5,6 +5,7 @@ import {
   A4_WIDTH_MM,
   A4_WIDTH_PX,
 } from '../config/presets';
+import { THEME_COLORS } from '../config/themeColors';
 import type {
   PhotoFitMode,
   PhotoboothCardPlacement,
@@ -14,6 +15,7 @@ import type {
   StandardFrameAssignMode,
 } from '../types';
 import { mmToPx } from './gridCalculator';
+import { loadHtmlImage } from './imageUtils';
 import { buildCutLines, renderCutLinesToCanvas } from './lineRenderer';
 import {
   drawPhotoboothCardToCanvas,
@@ -21,16 +23,6 @@ import {
   resolveStandardCellFrame,
 } from './photoboothRenderer';
 import { drawCroppedImageToCanvas } from './sheetPaginator';
-
-function loadHtmlImage(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`Không đọc được ảnh: ${url}`));
-    img.src = url;
-  });
-}
 
 function createExportCanvas(
   width: number,
@@ -163,7 +155,7 @@ export async function exportSheetsToPdf(
     const { canvas, ctx } = createExportCanvas(A4_WIDTH_PX, A4_HEIGHT_PX);
 
     // 1. Nền trắng giấy in A4
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = THEME_COLORS.paperBg;
     ctx.fillRect(0, 0, A4_WIDTH_PX, A4_HEIGHT_PX);
 
     // 2. Vẽ đường line kép chạm 4 mép A4 ở dưới lớp ảnh (1px @ 300 DPI)
@@ -248,7 +240,6 @@ export async function exportSheetsToPdf(
  */
 export async function exportPhotoboothSheetsToPdf(
   sheets: PhotoboothSheetLayout[],
-  captionText: string,
   options?: Pick<ExportPdfOptions, 'includeCutLines' | 'fileName' | 'onProgress'>
 ): Promise<void> {
   if (sheets.length === 0) {
@@ -294,7 +285,7 @@ export async function exportPhotoboothSheetsToPdf(
     options?.onProgress?.(i + 1, sheets.length);
 
     const { canvas, ctx } = createExportCanvas(A4_WIDTH_PX, A4_HEIGHT_PX);
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = THEME_COLORS.paperBg;
     ctx.fillRect(0, 0, A4_WIDTH_PX, A4_HEIGHT_PX);
 
     if (includeCutLines) {
@@ -323,7 +314,6 @@ export async function exportPhotoboothSheetsToPdf(
         { x, y, width, height },
         card,
         imageCache,
-        captionText,
         card.cell.rotated ?? sheet.grid.rotated
       );
     }
@@ -363,7 +353,6 @@ export async function exportPhotoboothSheetsToPdf(
 export async function exportPhotoboothFramesDirectToPdf(
   cards: PhotoboothCardPlacement[],
   frame: PhotoboothFrame,
-  captionText: string,
   options?: Pick<ExportPdfOptions, 'fileName' | 'onProgress'>
 ): Promise<void> {
   if (cards.length === 0) {
@@ -413,7 +402,7 @@ export async function exportPhotoboothFramesDirectToPdf(
     const orientation = wMm > hMm ? 'landscape' : 'portrait';
 
     const { canvas, ctx } = createExportCanvas(wPx, hPx);
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = THEME_COLORS.paperBg;
     ctx.fillRect(0, 0, wPx, hPx);
 
     drawPhotoboothCardToCanvas(
@@ -421,7 +410,6 @@ export async function exportPhotoboothFramesDirectToPdf(
       { x: 0, y: 0, width: wPx, height: hPx },
       cards[i],
       imageCache,
-      captionText,
       false,
       { showEmptySlotGuides: false }
     );

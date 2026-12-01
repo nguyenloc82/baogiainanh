@@ -12,6 +12,7 @@ import {
   type DocumentData,
 } from 'firebase/firestore';
 import { firestoreDb } from '../config/firebase';
+import { readLocalJson, writeLocalJson } from './storageUtils';
 import { saveStoredMaterials } from '../config/materials';
 import {
   fitFrameDataUrlForCloud,
@@ -36,48 +37,26 @@ const PRICING_STORAGE_KEY = 'print-layout-a4-pro.pricing.v1';
 const QUOTES_STORAGE_KEY = 'print-layout-a4-pro.quotes.v1';
 
 export function loadLocalPricingSettings(): Partial<PricingSettings> | null {
-  if (typeof window === 'undefined' || !window.localStorage) return null;
-  try {
-    const raw = window.localStorage.getItem(PRICING_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = readLocalJson<unknown>(PRICING_STORAGE_KEY, null);
+  return parsed && typeof parsed === 'object'
+    ? (parsed as Partial<PricingSettings>)
+    : null;
 }
 
 export function saveLocalPricingSettings(settings: PricingSettings): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    window.localStorage.setItem(PRICING_STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    // ignore
-  }
+  writeLocalJson(PRICING_STORAGE_KEY, settings);
 }
 
 export function loadLocalSavedQuotes(): SavedQuoteRecord[] {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
-  try {
-    const raw = window.localStorage.getItem(QUOTES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  const parsed = readLocalJson<unknown>(QUOTES_STORAGE_KEY, []);
+  return Array.isArray(parsed) ? (parsed as SavedQuoteRecord[]) : [];
 }
 
 function saveLocalSavedQuotes(quotes: SavedQuoteRecord[]): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    window.localStorage.setItem(QUOTES_STORAGE_KEY, JSON.stringify(quotes));
-  } catch {
-    // ignore
-  }
+  writeLocalJson(QUOTES_STORAGE_KEY, quotes);
 }
 
-export function mapFirestoreError(err: unknown): {
+function mapFirestoreError(err: unknown): {
   status: CloudSyncStatus;
   detail: string;
 } {
@@ -333,7 +312,7 @@ function subscribeFrameCollection(
   onFrames: (frames: PhotoboothFrame[]) => void,
   onStatus?: (status: CloudSyncStatus, detail?: string) => void
 ): () => void {
-  const q = query(colRef, orderBy('createdAt', 'asc'), limit(100));
+  const q = query(colRef, orderBy('createdAt', 'asc'), limit(300));
   return onSnapshot(
     q,
     (snapshot) => {

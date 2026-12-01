@@ -5,6 +5,7 @@ import type {
   SheetLayout,
   SheetPlacement,
 } from '../types';
+import { clampNumber } from './imageUtils';
 
 /**
  * Chia danh sách ảnh (nhân theo số bản copies) thành từng trang A4 nối tiếp nhau.
@@ -91,7 +92,7 @@ export function drawCroppedImageToCanvas(
 
   const fitMode: PhotoFitMode = options?.fitMode ?? 'cover';
   const maxPad = Math.max(0, Math.min(cellRect.width, cellRect.height) / 2 - 2);
-  const pad = Math.max(0, Math.min(maxPad, options?.innerPaddingPx ?? 0));
+  const pad = clampNumber(options?.innerPaddingPx ?? 0, 0, maxPad, 0);
 
   const boxX = cellRect.x + pad;
   const boxY = cellRect.y + pad;
@@ -125,8 +126,8 @@ export function drawCroppedImageToCanvas(
     fitMode === 'contain'
       ? Math.abs(drawH - targetH) / 2
       : Math.max(0, (drawH - targetH) / 2);
-  const clampedPanX = Math.max(-1, Math.min(1, photo.panX || 0));
-  const clampedPanY = Math.max(-1, Math.min(1, photo.panY || 0));
+  const clampedPanX = clampNumber(photo.panX || 0, -1, 1, 0);
+  const clampedPanY = clampNumber(photo.panY || 0, -1, 1, 0);
 
   const offsetX = clampedPanX * maxOffsetX;
   const offsetY = clampedPanY * maxOffsetY;

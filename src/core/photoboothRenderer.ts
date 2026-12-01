@@ -1,4 +1,5 @@
 import { buildGridSlots, DEFAULT_SLOT_AREA } from '../config/photoboothFrames';
+import { THEME_COLORS } from '../config/themeColors';
 import type {
   GridCell,
   GridLayout,
@@ -9,17 +10,122 @@ import type {
   PhotoboothSheetLayout,
   PhotoboothSlotPreset,
   PhotoboothSlotRect,
+  PhotoboothSlotShape,
   StandardFrameAssignMode,
 } from '../types';
+import { clampNumber } from './imageUtils';
 import { drawCroppedImageToCanvas, type DrawCellRectPx } from './sheetPaginator';
 
-export type SlotRectNorm = PhotoboothSlotRect;
+function resolveCornerRadius(w: number, h: number, borderRadius?: number): number {
+  const ratio = clampNumber(borderRadius ?? 0.14, 0, 0.5, 0.14);
+  return ratio * Math.min(w, h);
+}
+
+/**
+ * Vẽ đường dẫn hình học trên Canvas 2D cho từng kiểu ô (vuông, bo góc, tròn/oval).
+ */
+function traceSlotShapePath(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  rect: { x: number; y: number; width: number; height: number },
+  shape: PhotoboothSlotShape = 'rect',
+  borderRadius?: number
+): void {
+  const { x, y, width: w, height: h } = rect;
+  ctx.beginPath();
+  if (shape === 'ellipse') {
+    ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+    ctx.closePath();
+    return;
+  }
+  if (shape === 'rounded') {
+    const r = resolveCornerRadius(w, h, borderRadius);
+    if (r <= 0.5) {
+      ctx.rect(x, y, w, h);
+      return;
+    }
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y, x + w, y + r, r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h);
+    ctx.arcTo(x, y + h, x, y + h - r, r);
+    ctx.lineTo(x, y + r);
+    ctx.arcTo(x, y, x + r, y, r);
+    ctx.closePath();
+    return;
+  }
+  ctx.rect(x, y, w, h);
+}
+
+/**
+ * Kiểm tra điểm pixel (px, py) có nằm bên trong hình dáng của ô hay không.
+ */
+export function isPointInsideSlotShape(
+  px: number,
+  py: number,
+  rect: { x: number; y: number; width: number; height: number },
+  shape: PhotoboothSlotShape = 'rect',
+  borderRadius?: number
+): boolean {
+  const { x, y, width: w, height: h } = rect;
+  if (px < x || px > x + w || py < y || py > y + h) return false;
+  if (shape === 'rect') return true;
+
+  if (shape === 'ellipse') {
+    const rx = Math.max(0.5, w / 2);
+    const ry = Math.max(0.5, h / 2);
+    const dx = (px - (x + rx)) / rx;
+    const dy = (py - (y + ry)) / ry;
+    return dx * dx + dy * dy <= 1.002;
+  }
+
+  const r = resolveCornerRadius(w, h, borderRadius);
+  if (r <= 0.5) return true;
+  const cx = px < x + r ? x + r : px > x + w - r ? x + w - r : px;
+  const cy = py < y + r ? y + r : py > y + h - r ? y + h - r : py;
+  const dx = px - cx;
+  const dy = py - cy;
+  return dx * dx + dy * dy <= r * r + 0.5;
+}
+
+/**
+ * Style CSS bo viền tương ứng với hình dáng ô để hiển thị khung xem trước trên DOM.
+ */
+export function getSlotCssShapeStyle(
+  shape: PhotoboothSlotShape = 'rect',
+  borderRadius?: number
+): {
+  borderTopLeftRadius?: string;
+  borderTopRightRadius?: string;
+  borderBottomLeftRadius?: string;
+  borderBottomRightRadius?: string;
+} {
+  if (shape === 'ellipse') {
+    return {
+      borderTopLeftRadius: '50%',
+      borderTopRightRadius: '50%',
+      borderBottomLeftRadius: '50%',
+      borderBottomRightRadius: '50%',
+    };
+  }
+  if (shape === 'rounded') {
+    const pct = `${Math.round(Math.max(0, Math.min(0.5, borderRadius ?? 0.14)) * 100)}%`;
+    return {
+      borderTopLeftRadius: pct,
+      borderTopRightRadius: pct,
+      borderBottomLeftRadius: pct,
+      borderBottomRightRadius: pct,
+    };
+  }
+  return {};
+}
 
 /**
  * Quy đổi tọa độ chuẩn hóa của 1 ô trong Frame sang tọa độ mm trên tờ A4 (có xét xoay 90°).
  */
 export function mapSlotNormToCellMm(
-  slot: SlotRectNorm,
+  slot: PhotoboothSlotRect,
   cell: GridCell,
   gridRotated: boolean
 ): { xMm: number; yMm: number; widthMm: number; heightMm: number } {
@@ -45,7 +151,7 @@ export function mapSlotNormToCellMm(
  */
 export function getPhotoboothSlotRects(
   slotPreset: PhotoboothSlotPreset
-): SlotRectNorm[] {
+): PhotoboothSlotRect[] {
   if (slotPreset === 'strip-4') {
     const padX = 0.08;
     const padTop = 0.04;
@@ -107,7 +213,7 @@ export function getPhotoboothSlotRects(
 /**
  * Lấy danh sách tọa độ các ô ảnh thực tế của một Frame (ưu tiên customSlots đã nhận diện hoặc tùy chỉnh).
  */
-export function getFrameSlots(frame: PhotoboothFrame): SlotRectNorm[] {
+export function getFrameSlots(frame: PhotoboothFrame): PhotoboothSlotRect[] {
   if (frame.customSlots && frame.customSlots.length > 0) {
     return frame.customSlots;
   }
@@ -198,7 +304,6 @@ export function drawPhotoboothCardToCanvas(
   cellRect: DrawCellRectPx,
   card: PhotoboothCardPlacement,
   imageCache: Map<string, HTMLImageElement>,
-  captionText: string,
   gridRotated: boolean,
   options?: {
     showEmptySlotGuides?: boolean;
@@ -233,7 +338,7 @@ export function drawPhotoboothCardToCanvas(
   ctx.translate(-baseW / 2, -baseH / 2);
 
   // 1. Nền trắng dưới cùng
-  ctx.fillStyle = frame.overlayImageUrl ? '#FFFFFF' : frame.backgroundColor;
+  ctx.fillStyle = frame.overlayImageUrl ? THEME_COLORS.paperBg : frame.backgroundColor;
   ctx.fillRect(0, 0, baseW, baseH);
 
   // 2. Lớp dưới: Vẽ toàn bộ ảnh vào đúng tọa độ từng ô của frame
@@ -247,6 +352,14 @@ export function drawPhotoboothCardToCanvas(
     const img = photo ? imageCache.get(photo.activeUrl) : undefined;
 
     if (photo && img) {
+      ctx.save();
+      traceSlotShapePath(
+        ctx,
+        { x: sx, y: sy, width: sw, height: sh },
+        slot.shape,
+        slot.borderRadius
+      );
+      ctx.clip();
       drawCroppedImageToCanvas(
         ctx,
         img,
@@ -255,18 +368,25 @@ export function drawPhotoboothCardToCanvas(
         false,
         { fitMode: 'cover', innerPaddingPx: 0 }
       );
+      ctx.restore();
     } else if (showGuides) {
       ctx.save();
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.65)';
-      ctx.fillRect(sx, sy, sw, sh);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+      traceSlotShapePath(
+        ctx,
+        { x: sx, y: sy, width: sw, height: sh },
+        slot.shape,
+        slot.borderRadius
+      );
+      ctx.fillStyle = THEME_COLORS.slotPlaceholderFill;
+      ctx.fill();
+      ctx.strokeStyle = THEME_COLORS.cellGuideBorder;
       ctx.lineWidth = Math.max(1, baseW * 0.005);
       ctx.setLineDash([4, 3]);
-      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.stroke();
       ctx.setLineDash([]);
 
       if (sw >= 24 && sh >= 20) {
-        ctx.fillStyle = '#475569';
+        ctx.fillStyle = THEME_COLORS.textMuted;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         const fontSize = Math.max(
@@ -295,18 +415,6 @@ export function drawPhotoboothCardToCanvas(
       shouldPunch,
       overlayAlpha
     );
-  } else if (!overlayImg && captionText.trim()) {
-    const lastSlot = slots[slots.length - 1];
-    if (lastSlot) {
-      const footerTop = (lastSlot.y + lastSlot.height) * baseH;
-      const footerCenterY = footerTop + (baseH - footerTop) / 2;
-      const fontSize = Math.max(9, Math.round(baseW * 0.058));
-      ctx.fillStyle = frame.textColor;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
-      ctx.fillText(captionText.trim(), baseW / 2, footerCenterY, baseW * 0.86);
-    }
   }
 
   ctx.restore();
@@ -321,7 +429,7 @@ export function punchSlotWindowsInRgba(
   data: Uint8ClampedArray,
   width: number,
   height: number,
-  slots: SlotRectNorm[]
+  slots: PhotoboothSlotRect[]
 ): void {
   if (width <= 0 || height <= 0 || slots.length === 0) return;
 
@@ -394,6 +502,46 @@ export function punchSlotWindowsInRgba(
     const avgG = sumG / opaqueSamples;
     const avgB = sumB / opaqueSamples;
 
+    // Nếu vùng lõi không đồng màu (VD: Frame mockup có sẵn ảnh mẫu bên trong ô),
+    // đục sạch toàn bộ hình chữ nhật ô để ảnh khách thay thế hoàn toàn ảnh mẫu.
+    let uniformSamples = 0;
+    for (let y = cy0; y <= cy1; y += stepY) {
+      for (let x = cx0; x <= cx1; x += stepX) {
+        const off = (y * width + x) * 4;
+        if (data[off + 3] < 128) continue;
+        const dist =
+          Math.abs(data[off] - avgR) +
+          Math.abs(data[off + 1] - avgG) +
+          Math.abs(data[off + 2] - avgB);
+        if (dist <= 65) uniformSamples += 1;
+      }
+    }
+    const slotPxRect = {
+      x: slot.x * width,
+      y: slot.y * height,
+      width: slot.width * width,
+      height: slot.height * height,
+    };
+    const inSlotShape = (px: number, py: number) =>
+      isPointInsideSlotShape(
+        px + 0.5,
+        py + 0.5,
+        slotPxRect,
+        slot.shape,
+        slot.borderRadius
+      );
+
+    if (uniformSamples / opaqueSamples < 0.55) {
+      for (let y = y0; y <= y1; y += 1) {
+        for (let x = x0; x <= x1; x += 1) {
+          if (inSlotShape(x, y)) {
+            data[(y * width + x) * 4 + 3] = 0;
+          }
+        }
+      }
+      continue;
+    }
+
     let isWindowPixel: (r: number, g: number, b: number, a: number) => boolean;
     if (neutralRatio >= 0.65) {
       if (brightNeutralCount >= darkNeutralCount * 2) {
@@ -452,11 +600,13 @@ export function punchSlotWindowsInRgba(
       const cur = queue[head++];
       const cx = cur % width;
       const cy = Math.floor(cur / width);
-      data[cur * 4 + 3] = 0;
+      if (inSlotShape(cx, cy)) {
+        data[cur * 4 + 3] = 0;
+      }
 
       if (cx > x0) {
         const left = cur - 1;
-        if (!visited[left]) {
+        if (!visited[left] && inSlotShape(cx - 1, cy)) {
           const off = left * 4;
           if (isWindowPixel(data[off], data[off + 1], data[off + 2], data[off + 3])) {
             visited[left] = 1;
@@ -466,7 +616,7 @@ export function punchSlotWindowsInRgba(
       }
       if (cx < x1) {
         const right = cur + 1;
-        if (!visited[right]) {
+        if (!visited[right] && inSlotShape(cx + 1, cy)) {
           const off = right * 4;
           if (isWindowPixel(data[off], data[off + 1], data[off + 2], data[off + 3])) {
             visited[right] = 1;
@@ -476,7 +626,7 @@ export function punchSlotWindowsInRgba(
       }
       if (cy > y0) {
         const up = cur - width;
-        if (!visited[up]) {
+        if (!visited[up] && inSlotShape(cx, cy - 1)) {
           const off = up * 4;
           if (isWindowPixel(data[off], data[off + 1], data[off + 2], data[off + 3])) {
             visited[up] = 1;
@@ -486,7 +636,7 @@ export function punchSlotWindowsInRgba(
       }
       if (cy < y1) {
         const down = cur + width;
-        if (!visited[down]) {
+        if (!visited[down] && inSlotShape(cx, cy + 1)) {
           const off = down * 4;
           if (isWindowPixel(data[off], data[off + 1], data[off + 2], data[off + 3])) {
             visited[down] = 1;
@@ -503,7 +653,7 @@ function drawFrameOverlayOnCanvas(
   baseW: number,
   baseH: number,
   overlayImg: HTMLImageElement,
-  slots: SlotRectNorm[],
+  slots: PhotoboothSlotRect[],
   shouldPunch: boolean,
   overlayAlpha: number = 1
 ): void {
@@ -589,7 +739,7 @@ export function resolveStandardCellFrame(options: {
 /**
  * Lấy vùng đặt ảnh bên trong 1 Frame của chế độ In ảnh thường (mặc định phủ 100% nếu PNG viền trong suốt).
  */
-export function getStandardFrameInnerSlot(frame?: PhotoboothFrame): SlotRectNorm {
+export function getStandardFrameInnerSlot(frame?: PhotoboothFrame): PhotoboothSlotRect {
   if (!frame) return { x: 0, y: 0, width: 1, height: 1 };
   if (frame.customSlots && frame.customSlots.length > 0) {
     return frame.customSlots[0];
@@ -643,7 +793,7 @@ export function drawStandardCellWithFrame(
   }
   ctx.translate(-baseW / 2, -baseH / 2);
 
-  ctx.fillStyle = '#FFFFFF';
+  ctx.fillStyle = THEME_COLORS.paperBg;
   ctx.fillRect(0, 0, baseW, baseH);
 
   const sx = slot.x * baseW;
@@ -652,6 +802,14 @@ export function drawStandardCellWithFrame(
   const sh = slot.height * baseH;
 
   if (photo && img) {
+    ctx.save();
+    traceSlotShapePath(
+      ctx,
+      { x: sx, y: sy, width: sw, height: sh },
+      slot.shape,
+      slot.borderRadius
+    );
+    ctx.clip();
     drawCroppedImageToCanvas(
       ctx,
       img,
@@ -660,9 +818,18 @@ export function drawStandardCellWithFrame(
       false,
       { fitMode, innerPaddingPx }
     );
+    ctx.restore();
   } else {
-    ctx.fillStyle = 'rgba(241, 245, 249, 0.85)';
-    ctx.fillRect(sx, sy, sw, sh);
+    ctx.save();
+    traceSlotShapePath(
+      ctx,
+      { x: sx, y: sy, width: sw, height: sh },
+      slot.shape,
+      slot.borderRadius
+    );
+    ctx.fillStyle = THEME_COLORS.slotEmptyFill;
+    ctx.fill();
+    ctx.restore();
   }
 
   drawFrameOverlayOnCanvas(

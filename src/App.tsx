@@ -4,6 +4,7 @@ import {
   ControlSidebar,
   type PreviewOptions,
 } from './components/ControlSidebar';
+import { FrameLibraryView } from './components/FrameLibraryView';
 import { ImageAdjustModal } from './components/ImageAdjustModal';
 import { QuoteSummaryCard } from './components/QuoteSummaryCard';
 import { SavedQuotesPanel } from './components/SavedQuotesPanel';
@@ -13,8 +14,11 @@ import {
 } from './config/materials';
 import {
   FALLBACK_PHOTOBOOTH_FRAME,
+  type FrameUsageMap,
   loadCustomPhotoboothFrames,
+  loadFrameUsageMap,
   loadStandardCellFrames,
+  recordFrameUsage,
   saveCustomPhotoboothFrames,
   saveStandardCellFrames,
 } from './config/photoboothFrames';
@@ -32,6 +36,7 @@ import {
 } from './core/fileLoader';
 import { calculateGridLayout } from './core/gridCalculator';
 import { enhancePhoto } from './core/imageEnhancer';
+import type { LibraryKindFilter } from './core/frameLibraryUtils';
 import {
   exportPhotoboothFramesDirectToPdf,
   exportPhotoboothSheetsToPdf,
@@ -79,7 +84,6 @@ import type {
   PhotoboothCardSpec,
   PhotoboothFrame,
   PhotoboothGiftConfig,
-  PhotoboothOverlayMode,
   PhotoboothPrintMode,
   PhotoboothSlotArea,
   PhotoboothSlotPreset,
@@ -95,6 +99,13 @@ export function App() {
     SIZE_PRESETS.find((p) => p.id === DEFAULT_PRESET_ID) ?? SIZE_PRESETS[0];
 
   const [appMode, setAppMode] = useState<AppMode>('standard');
+  const [activeView, setActiveView] = useState<'workspace' | 'library'>('workspace');
+  const [libraryInitialFilter, setLibraryInitialFilter] =
+    useState<LibraryKindFilter>('all');
+  const [externalAddTrigger, setExternalAddTrigger] = useState<{
+    kind: 'photobooth' | 'standard';
+    nonce: number;
+  } | null>(null);
   const [photoboothViewMode, setPhotoboothViewMode] =
     useState<PhotoboothViewMode>('frame');
   const [photoboothFrames, setPhotoboothFrames] = useState<PhotoboothFrame[]>(
@@ -183,6 +194,9 @@ export function App() {
   >({});
   const [newlyAddedFrameId, setNewlyAddedFrameId] = useState<string | null>(
     null
+  );
+  const [frameUsageMap, setFrameUsageMap] = useState<FrameUsageMap>(() =>
+    loadFrameUsageMap()
   );
 
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
@@ -430,6 +444,7 @@ export function App() {
     const frame = photoboothFrames.find((f) => f.id === frameId);
     if (!frame) return;
     setSelectedFrameId(frameId);
+    setFrameUsageMap((prev) => recordFrameUsage(frameId, prev));
     setNewlyAddedFrameId(null);
     const maxPrintW = A4_WIDTH_MM - safeMarginMm * 2;
     const maxPrintH = A4_HEIGHT_MM - safeMarginMm * 2;
@@ -451,17 +466,22 @@ export function App() {
       pixelWidth?: number;
       pixelHeight?: number;
       customSlots?: PhotoboothSlotRect[];
+      slotsLocked?: boolean;
+      slotDetectionMethod?: PhotoboothFrame['slotDetectionMethod'];
       gridRows?: number;
       gridCols?: number;
       slotArea?: PhotoboothSlotArea;
-      overlayMode?: PhotoboothOverlayMode;
       punchSlotsOnOpaqueFrame?: boolean;
+      openManualEditor?: boolean;
       overlayImageUrl: string;
     }[]
   ) => {
     if (inputs.length === 0) return;
     const baseTs = Date.now();
     const newFrames: PhotoboothFrame[] = inputs.map((input, idx) => {
+      const hasDetectedSlots = Boolean(
+        input.customSlots && input.customSlots.length > 0
+      );
       const draftFrame: PhotoboothFrame = {
         id: `pb-custom-${baseTs}-${idx}`,
         name: input.name,
@@ -472,6 +492,9 @@ export function App() {
         pixelWidth: input.pixelWidth,
         pixelHeight: input.pixelHeight,
         customSlots: input.customSlots,
+        slotsLocked: input.slotsLocked ?? hasDetectedSlots,
+        slotDetectionMethod:
+          input.slotDetectionMethod ?? (hasDetectedSlots ? 'alpha' : 'grid'),
         gridRows: input.gridRows,
         gridCols: input.gridCols,
         slotArea: input.slotArea,
@@ -496,18 +519,28 @@ export function App() {
     });
     const firstAdded = newFrames[0];
     setSelectedFrameId(firstAdded.id);
-    if (
+    setFrameUsageMap((prev) => recordFrameUsage(firstAdded.id, prev));
+    const shouldOpenManualEditor =
       inputs.length === 1 &&
-      (!inputs[0].customSlots || inputs[0].customSlots.length === 0)
-    ) {
+      (Boolean(inputs[0].openManualEditor) ||
+        !firstAdded.slotsLocked ||
+        !inputs[0].customSlots ||
+        inputs[0].customSlots.length === 0);
+    if (shouldOpenManualEditor) {
+      setAppMode('photobooth');
+      setPhotoboothViewMode('frame');
       setNewlyAddedFrameId(firstAdded.id);
+      setActiveView('workspace');
+    } else {
+      setNewlyAddedFrameId(null);
     }
     setActiveSheetIndex(0);
   };
 
   const handleUpdateCustomFrame = (
     frameId: string,
-    patch: Partial<PhotoboothFrame>
+    patch: Partial<PhotoboothFrame>,
+    options?: { openManualEditor?: boolean }
   ) => {
     let updatedFrame: PhotoboothFrame | null = null;
     const next = photoboothFrames.map((f) => {
@@ -525,6 +558,15 @@ export function App() {
     setPhotoboothFrames(next);
     saveCustomPhotoboothFrames(next);
     void savePhotoboothFrameToCloud(updatedFrame, handleCloudStatus);
+    if (options?.openManualEditor) {
+      setSelectedFrameId(frameId);
+      setAppMode('photobooth');
+      setPhotoboothViewMode('frame');
+      setNewlyAddedFrameId(frameId);
+      setActiveView('workspace');
+    } else if (newlyAddedFrameId === frameId) {
+      setNewlyAddedFrameId(null);
+    }
   };
 
   const handleDeleteCustomFrame = (frameId: string) => {
@@ -593,6 +635,8 @@ export function App() {
       pixelWidth?: number;
       pixelHeight?: number;
       customSlots?: PhotoboothSlotRect[];
+      slotsLocked?: boolean;
+      slotDetectionMethod?: PhotoboothFrame['slotDetectionMethod'];
       slotArea?: PhotoboothSlotArea;
       punchSlotsOnOpaqueFrame?: boolean;
       overlayImageUrl: string;
@@ -600,26 +644,32 @@ export function App() {
   ) => {
     if (inputs.length === 0) return;
     const baseTs = Date.now();
-    const newFrames: PhotoboothFrame[] = inputs.map((input, idx) => ({
-      id: `std-frame-${baseTs}-${idx}`,
-      name: input.name,
-      slotPreset: 'custom-grid',
-      slotCount: 1,
-      widthMm: input.widthMm,
-      heightMm: input.heightMm,
-      pixelWidth: input.pixelWidth,
-      pixelHeight: input.pixelHeight,
-      customSlots: input.customSlots,
-      gridRows: 1,
-      gridCols: 1,
-      slotArea: input.slotArea,
-      overlayMode: 'under-frame',
-      punchSlotsOnOpaqueFrame: input.punchSlotsOnOpaqueFrame ?? true,
-      backgroundColor: '#FFFFFF',
-      textColor: '#1E293B',
-      overlayImageUrl: input.overlayImageUrl,
-      isCustom: true,
-    }));
+    const newFrames: PhotoboothFrame[] = inputs.map((input, idx) => {
+      const hasSlots = Boolean(input.customSlots && input.customSlots.length > 0);
+      return {
+        id: `std-frame-${baseTs}-${idx}`,
+        name: input.name,
+        slotPreset: 'custom-grid',
+        slotCount: 1,
+        widthMm: input.widthMm,
+        heightMm: input.heightMm,
+        pixelWidth: input.pixelWidth,
+        pixelHeight: input.pixelHeight,
+        customSlots: input.customSlots,
+        slotsLocked: input.slotsLocked ?? hasSlots,
+        slotDetectionMethod:
+          input.slotDetectionMethod ?? (hasSlots ? 'alpha' : 'grid'),
+        gridRows: 1,
+        gridCols: 1,
+        slotArea: input.slotArea,
+        overlayMode: 'under-frame',
+        punchSlotsOnOpaqueFrame: input.punchSlotsOnOpaqueFrame ?? true,
+        backgroundColor: '#FFFFFF',
+        textColor: '#1E293B',
+        overlayImageUrl: input.overlayImageUrl,
+        isCustom: true,
+      };
+    });
     const next = [...standardFrames, ...newFrames];
     setStandardFrames(next);
     saveStandardCellFrames(next);
@@ -1227,6 +1277,9 @@ export function App() {
     setPhotoboothCardSpecs((prev) =>
       prev.map((s) => (s.id === specId ? { ...s, ...patch } : s))
     );
+    if (patch.frameId) {
+      setFrameUsageMap((prev) => recordFrameUsage(patch.frameId!, prev));
+    }
   };
 
   const handleDeleteCardSpec = (specId: string) => {
@@ -1325,6 +1378,12 @@ export function App() {
     if (isExportingPdf) return;
     if (appMode === 'photobooth') {
       if (photos.length === 0) return;
+      const usedIds = Array.from(
+        new Set(photoboothAllCards.map((c) => c.frame.id).concat(selectedFrame.id))
+      );
+      setFrameUsageMap((prev) =>
+        usedIds.reduce((acc, id) => recordFrameUsage(id, acc), prev)
+      );
       if (photoboothViewMode === 'frame') {
         if (photoboothAllCards.length === 0) return;
         setIsExportingPdf(true);
@@ -1332,7 +1391,6 @@ export function App() {
           await exportPhotoboothFramesDirectToPdf(
             photoboothAllCards,
             selectedFrame,
-            '',
             {
               onProgress: (cur, total) =>
                 setPdfProgressText(`Đang xuất tấm ${cur}/${total}...`),
@@ -1348,7 +1406,7 @@ export function App() {
       if (photoboothSheets.length === 0) return;
       setIsExportingPdf(true);
       try {
-        await exportPhotoboothSheetsToPdf(photoboothSheets, '', {
+        await exportPhotoboothSheetsToPdf(photoboothSheets, {
           includeCutLines: previewOptions.showCutLines,
           onProgress: (cur, total) =>
             setPdfProgressText(`Đang xuất trang ${cur}/${total}...`),
@@ -1448,6 +1506,12 @@ export function App() {
   return (
     <div className="min-h-screen lg:h-screen flex flex-col lg:flex-row lg:overflow-hidden bg-slate-100">
       <ControlSidebar
+        isHidden={activeView === 'library'}
+        onOpenFrameLibrary={(kind = 'all') => {
+          setLibraryInitialFilter(kind);
+          setActiveView('library');
+        }}
+        externalAddTrigger={externalAddTrigger}
         appMode={appMode}
         onAppModeChange={(mode) => {
           setAppMode(mode);
@@ -1455,6 +1519,7 @@ export function App() {
         }}
         photoboothViewMode={photoboothViewMode}
         photoboothFrames={photoboothFrames}
+        frameUsageMap={frameUsageMap}
         selectedFrameId={selectedFrame.id}
         onSelectFrame={handleSelectFrame}
         onAddCustomFrames={handleAddCustomFrames}
@@ -1542,6 +1607,38 @@ export function App() {
         onExportPdf={handleExportPdf}
       />
 
+      {activeView === 'library' ? (
+        <FrameLibraryView
+          photoboothFrames={photoboothFrames}
+          standardFrames={standardFrames}
+          selectedPhotoboothFrameId={selectedFrame.id}
+          selectedStandardFrameId={activeStandardFrame?.id ?? null}
+          standardFrameEnabled={standardFrameEnabled}
+          initialKindFilter={libraryInitialFilter}
+          onBackToWorkspace={() => setActiveView('workspace')}
+          onUsePhotoboothFrame={(frameId, openEditor) => {
+            setSelectedFrameId(frameId);
+            setAppMode('photobooth');
+            setPhotoboothViewMode('frame');
+            setActiveSheetIndex(0);
+            setNewlyAddedFrameId(openEditor ? frameId : null);
+            setActiveView('workspace');
+          }}
+          onUseStandardFrame={(frameId) => {
+            setSelectedStandardFrameId(frameId);
+            setStandardFrameEnabled(true);
+            setAppMode('standard');
+            setActiveView('workspace');
+          }}
+          onUpdatePhotoboothFrame={handleUpdateCustomFrame}
+          onUpdateStandardFrame={handleUpdateStandardFrame}
+          onDeletePhotoboothFrame={handleDeleteCustomFrame}
+          onDeleteStandardFrame={handleDeleteStandardFrame}
+          onOpenAddModal={(kind) =>
+            setExternalAddTrigger({ kind, nonce: Date.now() })
+          }
+        />
+      ) : (
       <main
         onDragOver={(e) => {
           e.preventDefault();
@@ -1673,7 +1770,6 @@ export function App() {
             setPhotoboothViewMode(mode);
             setActiveSheetIndex(0);
           }}
-          photoboothCaption=""
           totalSheets={activeTotalSheets}
           activeSheetIndex={activeSheetIndex}
           onChangeSheetIndex={setActiveSheetIndex}
@@ -1697,11 +1793,22 @@ export function App() {
               rotationDeg: ((target.rotationDeg + 90) % 360) as 0 | 90 | 180 | 270,
             });
           }}
-          onUpdateFrameSlots={(frameId, slots) =>
+          onUpdateFrameSlots={(frameId, slots, meta) =>
             handleUpdateCustomFrame(frameId, {
               slotPreset: 'custom-grid',
               customSlots: slots,
               slotCount: slots.length,
+              ...(meta?.slotsLocked !== undefined
+                ? { slotsLocked: meta.slotsLocked }
+                : {}),
+              ...(meta?.slotDetectionMethod !== undefined
+                ? { slotDetectionMethod: meta.slotDetectionMethod }
+                : {}),
+              ...(meta?.gridRows !== undefined ? { gridRows: meta.gridRows } : {}),
+              ...(meta?.gridCols !== undefined ? { gridCols: meta.gridCols } : {}),
+              ...(meta?.punchSlotsOnOpaqueFrame !== undefined
+                ? { punchSlotsOnOpaqueFrame: meta.punchSlotsOnOpaqueFrame }
+                : {}),
             })
           }
           onAssignPhotoToSlot={handleAssignPhotoToSlot}
@@ -1762,6 +1869,7 @@ export function App() {
           }}
         />
       </main>
+      )}
 
       {selectedPhoto && (
         <ImageAdjustModal

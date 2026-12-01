@@ -3,6 +3,7 @@ import {
   DPI_WARNING_THRESHOLD,
 } from '../config/presets';
 import type { DpiAssessment, EnhanceMethod, PhotoFitMode, PhotoItem } from '../types';
+import { clampNumber, loadHtmlImage } from './imageUtils';
 
 const MM_PER_INCH = 25.4;
 
@@ -66,7 +67,7 @@ export function assessPhotoDpi(
 /**
  * Bộ lọc Unsharp Mask (3x3 Laplacian sharpen có kiểm soát) giúp cạnh ảnh, mắt, tóc sắc nét hơn khi in.
  */
-export function applyUnsharpMask(
+function applyUnsharpMask(
   canvas: HTMLCanvasElement,
   amount: number = 0.45
 ): HTMLCanvasElement {
@@ -82,7 +83,7 @@ export function applyUnsharpMask(
   // Sao chép viền ngoài giữ nguyên
   dData.set(sData);
 
-  const k = Math.max(0, Math.min(1.5, amount));
+  const k = clampNumber(amount, 0, 1.5, 0.45);
   for (let y = 1; y < height - 1; y += 1) {
     for (let x = 1; x < width - 1; x += 1) {
       const idx = (y * width + x) * 4;
@@ -104,16 +105,6 @@ export function applyUnsharpMask(
 
   ctx.putImageData(dst, 0, 0);
   return canvas;
-}
-
-function loadHtmlImage(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Không tải được ảnh để làm nét'));
-    img.src = url;
-  });
 }
 
 function canvasToBlobUrl(canvas: HTMLCanvasElement): Promise<string> {

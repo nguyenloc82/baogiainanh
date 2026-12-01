@@ -238,12 +238,21 @@ export type PhotoboothOverlayMode = 'under-frame' | 'over-frame';
 
 export type PhotoboothViewMode = 'frame' | 'a4';
 
+export type PhotoboothSlotShape =
+  | 'rect'
+  | 'rounded'
+  | 'ellipse';
+
 export interface PhotoboothSlotRect {
   /** Tọa độ chuẩn hóa [0..1] bên trong Frame */
   x: number;
   y: number;
   width: number;
   height: number;
+  /** Hình dáng ô ảnh (mặc định 'rect' — hỗ trợ bo góc, tròn/oval) */
+  shape?: PhotoboothSlotShape;
+  /** Độ bo góc chuẩn hóa theo cạnh ngắn [0..0.5] khi shape = 'rounded' */
+  borderRadius?: number;
 }
 
 export interface PhotoboothSlotArea {
@@ -269,6 +278,10 @@ export interface PhotoboothFrame {
   pixelHeight?: number;
   /** Danh sách tọa độ từng ô ảnh (tự động phát hiện từ lỗ trong suốt hoặc chia lưới) */
   customSlots?: PhotoboothSlotRect[];
+  /** Đã khóa vị trí các ô ảnh sau khi tự khoanh vùng hoặc căn chỉnh thủ công */
+  slotsLocked?: boolean;
+  /** Nguồn xác định tọa độ ô ảnh */
+  slotDetectionMethod?: 'alpha' | 'opaque' | 'grid' | 'manual';
   gridRows?: number;
   gridCols?: number;
   slotArea?: PhotoboothSlotArea;
@@ -282,8 +295,6 @@ export interface PhotoboothFrame {
   textColor: string;
   /** Màu viền trang trí bên trong (tùy chọn) */
   accentColor?: string;
-  /** Kiểu lỗ phim 35mm cổ điển */
-  filmHoles?: boolean;
   /** Ảnh Frame do người dùng tải lên (Data URL) */
   overlayImageUrl?: string;
   isCustom?: boolean;

@@ -7,9 +7,10 @@ import {
   RotateCw,
   Sparkles,
   Trash2,
-  X,
 } from 'lucide-react';
+import { THEME_COLORS } from '../config/themeColors';
 import { assessPhotoDpi } from '../core/imageEnhancer';
+import { clampNumber, loadHtmlImage, parseClampedNumber } from '../core/imageUtils';
 import { drawStandardCellWithFrame } from '../core/photoboothRenderer';
 import { drawCroppedImageToCanvas } from '../core/sheetPaginator';
 import type {
@@ -18,6 +19,7 @@ import type {
   PhotoItem,
   PhotoboothFrame,
 } from '../types';
+import { BaseModal } from './ui/BaseModal';
 
 interface ImageAdjustModalProps {
   photo: PhotoItem;
@@ -82,14 +84,11 @@ export function ImageAdjustModal({
   // Tải & decode ảnh 1 lần theo activeUrl để kéo/zoom 60fps không bị chớp trắng
   useEffect(() => {
     let cancelled = false;
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      if (!cancelled) {
-        setLoadedImg(img);
-      }
-    };
-    img.src = photo.activeUrl;
+    void loadHtmlImage(photo.activeUrl)
+      .then((img) => {
+        if (!cancelled) setLoadedImg(img);
+      })
+      .catch(() => {});
 
     return () => {
       cancelled = true;
@@ -103,14 +102,11 @@ export function ImageAdjustModal({
       return;
     }
     let cancelled = false;
-    const fImg = new Image();
-    fImg.crossOrigin = 'anonymous';
-    fImg.onload = () => {
-      if (!cancelled) {
-        setLoadedFrameImg(fImg);
-      }
-    };
-    fImg.src = url;
+    void loadHtmlImage(url)
+      .then((fImg) => {
+        if (!cancelled) setLoadedFrameImg(fImg);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -136,7 +132,7 @@ export function ImageAdjustModal({
     if (canvas.width !== cw) canvas.width = cw;
     if (canvas.height !== ch) canvas.height = ch;
 
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = THEME_COLORS.paperBg;
     ctx.fillRect(0, 0, cw, ch);
     const padPx = innerPaddingMm * (cw / Math.max(1, layout.cellWidthMm));
     const draftPhoto = {
@@ -172,7 +168,7 @@ export function ImageAdjustModal({
     }
     if (padPx > 0) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
+      ctx.strokeStyle = THEME_COLORS.cellGuideStroke;
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.strokeRect(padPx, padPx, cw - padPx * 2, ch - padPx * 2);
@@ -209,8 +205,8 @@ export function ImageAdjustModal({
     if (!dragStateRef.current.dragging) return;
     const dx = (e.clientX - dragStateRef.current.startX) / 90;
     const dy = (e.clientY - dragStateRef.current.startY) / 90;
-    const nextPanX = Math.max(-1, Math.min(1, dragStateRef.current.startPanX + dx));
-    const nextPanY = Math.max(-1, Math.min(1, dragStateRef.current.startPanY + dy));
+    const nextPanX = clampNumber(dragStateRef.current.startPanX + dx, -1, 1, 0);
+    const nextPanY = clampNumber(dragStateRef.current.startPanY + dy, -1, 1, 0);
     setDraftPan({ panX: nextPanX, panY: nextPanY });
   };
 
@@ -229,33 +225,13 @@ export function ImageAdjustModal({
       : 'bg-rose-100 text-rose-800 border-rose-200';
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4"
-      onClick={onClose}
+    <BaseModal
+      onClose={onClose}
+      title={`Căn khung & Làm nét ảnh: ${photo.name}`}
+      subtitle={`Kích thước gốc: ${photo.width} × ${photo.height} px · Khung in: ${layout.cellWidthMm} × ${layout.cellHeightMm} mm`}
+      containerClassName="w-full max-w-3xl max-h-[92vh] rounded-2xl"
+      bodyClassName="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_260px] gap-6 items-start"
     >
-      <div
-        className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50 shrink-0">
-          <div className="min-w-0 flex-1">
-            <h3 className="text-sm font-bold text-slate-900 truncate">
-              Căn khung & Làm nét ảnh: {photo.name}
-            </h3>
-            <p className="text-xs text-slate-500">
-              Kích thước gốc: {photo.width} × {photo.height} px · Khung in: {layout.cellWidthMm} × {layout.cellHeightMm} mm
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_260px] gap-6 items-start">
           {/* Vùng kéo căn crop trực tiếp */}
           <div className="flex flex-col items-center gap-3 min-w-0">
             <div className="w-full bg-slate-100 border border-slate-200 rounded-xl p-4 flex items-center justify-center min-h-[280px] overflow-hidden">
@@ -396,7 +372,9 @@ export function ImageAdjustModal({
                   value={photo.copies}
                   onChange={(e) =>
                     onUpdate(photo.id, {
-                      copies: Math.max(1, Math.min(200, Number(e.target.value) || 1)),
+                      copies: Math.round(
+                        parseClampedNumber(e.target.value, 1, 200, 1)
+                      ),
                     })
                   }
                   className="w-16 text-center rounded-lg border border-slate-300 py-1.5 text-sm font-bold"
@@ -471,8 +449,6 @@ export function ImageAdjustModal({
               Xóa ảnh này khỏi danh sách
             </button>
           </div>
-        </div>
-      </div>
-    </div>
+    </BaseModal>
   );
 }

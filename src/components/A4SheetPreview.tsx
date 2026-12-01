@@ -8,10 +8,12 @@ import {
   Frame,
   LayoutGrid,
   Link2,
+  Lock,
   Move,
   Plus,
   RotateCcw,
   RotateCw,
+  ScanSearch,
   Sliders,
   Sparkles,
   Trash2,
@@ -19,17 +21,26 @@ import {
 } from 'lucide-react';
 import {
   alignAndDistributeSlots,
+  analyzeFrameFromSample,
+  analyzeFrameImage,
+  analyzeFrameInRoi,
   buildGridSlotsFromMm,
   inspectSlotsSpacing,
+  mirrorSlotsHorizontally,
+  toFrameSlotDetectionMethod,
 } from '../config/photoboothFrames';
+import { THEME_COLORS } from '../config/themeColors';
+import { RegionDrawOverlay } from './RegionDrawOverlay';
 import { assessPhotoDpi } from '../core/imageEnhancer';
 import { extractFilesFromDataTransfer } from '../core/fileLoader';
+import { clampNumber, loadHtmlImage } from '../core/imageUtils';
 import { buildCutLines, renderCutLinesToCanvas } from '../core/lineRenderer';
 import type { FreeRect } from '../core/photoboothPacker';
 import {
   drawPhotoboothCardToCanvas,
   drawStandardCellWithFrame,
   getFrameSlots,
+  getSlotCssShapeStyle,
   mapSlotNormToCellMm,
   resolveStandardCellFrame,
 } from '../core/photoboothRenderer';
@@ -44,6 +55,7 @@ import type {
   PhotoboothFrame,
   PhotoboothSheetLayout,
   PhotoboothSlotRect,
+  PhotoboothSlotShape,
   PhotoboothViewMode,
   SheetLayout,
   StandardFrameAssignMode,
@@ -68,7 +80,6 @@ interface A4SheetPreviewProps {
   hasCustomFrames?: boolean;
   photoboothViewMode?: PhotoboothViewMode;
   onPhotoboothViewModeChange?: (mode: PhotoboothViewMode) => void;
-  photoboothCaption: string;
   totalSheets: number;
   activeSheetIndex: number;
   onChangeSheetIndex: (index: number) => void;
@@ -77,7 +88,17 @@ interface A4SheetPreviewProps {
   innerPaddingMm: number;
   onSelectPhoto: (photo: PhotoItem, cellGlobalIndex?: number) => void;
   onRotatePhoto: (photoId: string) => void;
-  onUpdateFrameSlots?: (frameId: string, slots: PhotoboothSlotRect[]) => void;
+  onUpdateFrameSlots?: (
+    frameId: string,
+    slots: PhotoboothSlotRect[],
+    meta?: {
+      slotsLocked?: boolean;
+      slotDetectionMethod?: PhotoboothFrame['slotDetectionMethod'];
+      gridRows?: number;
+      gridCols?: number;
+      punchSlotsOnOpaqueFrame?: boolean;
+    }
+  ) => void;
   onAssignPhotoToSlot?: (
     cardIndex: number,
     slotIndex: number,
@@ -113,7 +134,7 @@ type PreviewRotation = 0 | -90 | 90;
 type SlotDragHandle = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 function clamp01(val: number, min = 0, max = 1): number {
-  return Math.max(min, Math.min(max, val));
+  return clampNumber(val, min, max, min);
 }
 
 function findClosestSnap(
@@ -219,7 +240,6 @@ export function A4SheetPreview({
   hasCustomFrames = true,
   photoboothViewMode = 'frame',
   onPhotoboothViewModeChange,
-  photoboothCaption,
   totalSheets,
   activeSheetIndex,
   onChangeSheetIndex,
@@ -282,6 +302,12 @@ export function A4SheetPreview({
     vertical: number[];
     horizontal: number[];
   }>({ vertical: [], horizontal: [] });
+  const [isAutoDetectingSlots, setIsAutoDetectingSlots] = useState(false);
+  const [regionDrawMode, setRegionDrawMode] = useState<'off' | 'sample' | 'roi'>('off');
+  const [autoDetectStatus, setAutoDetectStatus] = useState<{
+    kind: 'success' | 'warn';
+    text: string;
+  } | null>(null);
 
   const activeDirectCard =
     photoboothAllCards[activeCardIndex] ?? photoboothAllCards[0];
@@ -306,6 +332,8 @@ export function A4SheetPreview({
     setDraftSlots(null);
     setSnapGuides({ vertical: [], horizontal: [] });
     setSelectedSlotIdx(0);
+    setAutoDetectStatus(null);
+    setRegionDrawMode('off');
     if (!isFrameDirectView) {
       setIsEditingSlots(false);
     } else if (
@@ -316,6 +344,60 @@ export function A4SheetPreview({
       setIsEditingSlots(true);
     }
   }, [selectedFrame?.id, isFrameDirectView, newlyAddedFrameId, onUpdateFrameSlots]);
+
+  const runFrameSlotDetection = async (
+    mode: 'full' | 'sample' | 'roi',
+    rect?: PhotoboothSlotRect
+  ) => {
+    if (!selectedFrame?.overlayImageUrl || !onUpdateFrameSlots || isAutoDetectingSlots) {
+      return;
+    }
+    setIsAutoDetectingSlots(true);
+    setAutoDetectStatus(null);
+    try {
+      const analysis =
+        mode === 'sample' && rect
+          ? await analyzeFrameFromSample(selectedFrame.overlayImageUrl, rect)
+          : mode === 'roi' && rect
+            ? await analyzeFrameInRoi(selectedFrame.overlayImageUrl, rect)
+            : await analyzeFrameImage(selectedFrame.overlayImageUrl);
+      if (analysis.detectedSlots.length > 0) {
+        onUpdateFrameSlots(selectedFrame.id, analysis.detectedSlots, {
+          slotsLocked: true,
+          slotDetectionMethod: toFrameSlotDetectionMethod(analysis.detectionMethod),
+          gridRows: analysis.inferredRows,
+          gridCols: analysis.inferredCols,
+          punchSlotsOnOpaqueFrame: analysis.punchSlotsOnOpaqueFrame,
+        });
+        setDraftSlots(null);
+        setSelectedSlotIdx(0);
+        setIsEditingSlots(false);
+        setRegionDrawMode('off');
+        onClearNewlyAddedFrame?.();
+        setAutoDetectStatus({
+          kind: 'success',
+          text:
+            mode === 'full'
+              ? `✓ Đã tự khoanh & khóa ${analysis.detectedSlots.length} ô (${analysis.inferredRows}×${analysis.inferredCols})`
+              : `✓ AI đã khoanh & khóa ${analysis.detectedSlots.length} ô theo vùng bạn chọn (${analysis.inferredRows}×${analysis.inferredCols})`,
+        });
+      } else {
+        setIsEditingSlots(true);
+        setRegionDrawMode('off');
+        setAutoDetectStatus({
+          kind: 'warn',
+          text: 'Chưa tự nhận diện được ô trên vùng này — hãy kéo chỉnh thủ công hoặc thử Khoanh 1 ô mẫu.',
+        });
+      }
+    } catch {
+      setAutoDetectStatus({
+        kind: 'warn',
+        text: 'Không phân tích được ảnh Frame để tự khoanh ô.',
+      });
+    } finally {
+      setIsAutoDetectingSlots(false);
+    }
+  };
 
   useEffect(() => {
     if (spacingSummary.isUniformGrid) {
@@ -386,6 +468,7 @@ export function A4SheetPreview({
         }
         return {
           slot: {
+            ...initial,
             x: nextX,
             y: nextY,
             width: initial.width,
@@ -436,6 +519,7 @@ export function A4SheetPreview({
 
       return {
         slot: {
+          ...initial,
           x: left,
           y: top,
           width: right - left,
@@ -668,13 +752,12 @@ export function A4SheetPreview({
     let cancelled = false;
     Array.from(urlSet).forEach((url) => {
       if (loadedImages[url]) return;
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        if (cancelled) return;
-        setLoadedImages((prev) => ({ ...prev, [url]: img }));
-      };
-      img.src = url;
+      void loadHtmlImage(url)
+        .then((img) => {
+          if (cancelled) return;
+          setLoadedImages((prev) => ({ ...prev, [url]: img }));
+        })
+        .catch(() => {});
     });
 
     return () => {
@@ -709,7 +792,7 @@ export function A4SheetPreview({
       canvas.width = canvasW;
       canvas.height = canvasH;
 
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = THEME_COLORS.paperBg;
       ctx.fillRect(0, 0, canvasW, canvasH);
 
       const cardToRender: PhotoboothCardPlacement = activeDirectCard
@@ -746,7 +829,6 @@ export function A4SheetPreview({
         { x: 0, y: 0, width: canvasW, height: canvasH },
         cardToRender,
         imageCache,
-        photoboothCaption,
         false,
         {
           showEmptySlotGuides: !isEditingSlots,
@@ -780,7 +862,7 @@ export function A4SheetPreview({
     }
 
     // 1. Nền giấy A4 trắng tinh
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = THEME_COLORS.paperBg;
     ctx.fillRect(0, 0, portraitW, portraitH);
 
     // 2. Đường line kép chạm 4 mép tờ A4
@@ -801,7 +883,7 @@ export function A4SheetPreview({
       activeSheetGrid.rows > 0
     ) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+      ctx.strokeStyle = THEME_COLORS.cellGuideSubtle;
       ctx.lineWidth = Math.max(1, dpr * 0.75);
       ctx.setLineDash([4 * dpr, 4 * dpr]);
       for (let c = 1; c < activeSheetGrid.cols; c += 1) {
@@ -834,7 +916,7 @@ export function A4SheetPreview({
     // 3. Khung lề an toàn Epson L8050
     if (previewOptions.showSafeMargin && activeSheetGrid.safeMarginMm > 0) {
       ctx.save();
-      ctx.strokeStyle = '#38BDF8';
+      ctx.strokeStyle = THEME_COLORS.safeMargin;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([8, 6]);
       ctx.strokeRect(
@@ -871,7 +953,6 @@ export function A4SheetPreview({
             { x, y, width: w, height: h },
             pbCard,
             imageCache,
-            photoboothCaption,
             cell.rotated ?? activeSheetGrid.rotated
           );
           continue;
@@ -968,20 +1049,20 @@ export function A4SheetPreview({
         }
         ctx.save();
         ctx.fillStyle = cellStdFrame && activeStdFrameImg
-          ? 'rgba(255, 255, 255, 0.08)'
+          ? THEME_COLORS.slotTransparentFill
           : placement
-            ? 'rgba(226, 232, 240, 0.7)'
-            : 'rgba(241, 245, 249, 0.78)';
+            ? THEME_COLORS.slotOverlayFill
+            : THEME_COLORS.slotEmptyPreview;
         ctx.fillRect(x, y, w, h);
 
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+        ctx.strokeStyle = THEME_COLORS.cellGuideBorder;
         ctx.lineWidth = 1;
         ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
 
         if (appMode === 'standard' && innerPaddingMm > 0) {
           const padPx = innerPaddingMm * scaleX;
           if (w - padPx * 2 > 8 && h - padPx * 2 > 8) {
-            ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+            ctx.strokeStyle = THEME_COLORS.safeMarginStroke;
             ctx.setLineDash([4, 3]);
             ctx.strokeRect(
               x + padPx,
@@ -994,7 +1075,7 @@ export function A4SheetPreview({
         }
 
         if (previewOptions.showCellLabels && w >= 48 && h >= 48) {
-          ctx.fillStyle = '#334155';
+          ctx.fillStyle = THEME_COLORS.textBody;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
 
@@ -1013,7 +1094,7 @@ export function A4SheetPreview({
             10,
             Math.min(15, Math.floor(titleSize * 0.68))
           );
-          ctx.fillStyle = '#64748B';
+          ctx.fillStyle = THEME_COLORS.textSubtle;
           ctx.font = `500 ${subSize}px Inter, system-ui, sans-serif`;
           ctx.fillText(
             `${cell.widthMm}×${cell.heightMm}mm`,
@@ -1043,7 +1124,6 @@ export function A4SheetPreview({
     standardFrameAssignMode,
     standardCellFrameOverrides,
     photoboothSheet,
-    photoboothCaption,
     cutLines,
     previewOptions,
     loadedImages,
@@ -1113,32 +1193,83 @@ export function A4SheetPreview({
         )}
 
         {isFrameDirectView && selectedFrame && onUpdateFrameSlots && (
-          <button
-            type="button"
-            onClick={() => {
-              if (isEditingSlots) {
-                onClearNewlyAddedFrame?.();
-              }
-              setIsEditingSlots((v) => !v);
-            }}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border shadow-sm transition-colors ${
-              isEditingSlots
-                ? 'bg-amber-500 text-white border-amber-500'
-                : 'bg-white text-pink-700 border-pink-300 hover:bg-pink-50'
-            }`}
-          >
-            {isEditingSlots ? (
+          <div className="inline-flex flex-wrap items-center gap-1.5">
+            {selectedFrame.overlayImageUrl && (
               <>
-                <Check className="w-3.5 h-3.5" />
-                Xong (Khóa vị trí ô)
-              </>
-            ) : (
-              <>
-                <Move className="w-3.5 h-3.5" />
-                Chỉnh kích thước & vị trí ô
+                <button
+                  type="button"
+                  disabled={isAutoDetectingSlots}
+                  onClick={() => void runFrameSlotDetection('full')}
+                  title="Quét toàn bộ ảnh Frame để tự động khoanh vùng và khóa vị trí các ô"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 shadow-sm transition-colors disabled:opacity-60"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {isAutoDetectingSlots ? 'Đang khoanh...' : 'Tự khoanh & Khóa ô'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isAutoDetectingSlots}
+                  onClick={() => {
+                    setRegionDrawMode((m) => {
+                      const next = m === 'off' ? 'sample' : 'off';
+                      if (next !== 'off') setIsEditingSlots(false);
+                      return next;
+                    });
+                  }}
+                  title="Kéo khoanh 1 ô ảnh mẫu hoặc vùng chứa lưới để AI nhận diện chính xác"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border shadow-sm transition-colors disabled:opacity-60 ${
+                    regionDrawMode !== 'off'
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : 'bg-white text-sky-700 border-sky-300 hover:bg-sky-50'
+                  }`}
+                >
+                  <ScanSearch className="w-3.5 h-3.5" />
+                  {regionDrawMode !== 'off' ? 'Đang bật Khoanh vùng AI' : 'Khoanh vùng AI'}
+                </button>
               </>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (isEditingSlots) {
+                  onUpdateFrameSlots(selectedFrame.id, currentFrameSlots, {
+                    slotsLocked: true,
+                    slotDetectionMethod:
+                      selectedFrame.slotDetectionMethod ?? 'manual',
+                  });
+                  onClearNewlyAddedFrame?.();
+                } else {
+                  setRegionDrawMode('off');
+                }
+                setIsEditingSlots((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border shadow-sm transition-colors ${
+                isEditingSlots
+                  ? 'bg-amber-500 text-white border-amber-500'
+                  : 'bg-white text-pink-700 border-pink-300 hover:bg-pink-50'
+              }`}
+            >
+              {isEditingSlots ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  Xong (Khóa vị trí ô)
+                </>
+              ) : (
+                <>
+                  <Move className="w-3.5 h-3.5" />
+                  Chỉnh kích thước & vị trí ô
+                </>
+              )}
+            </button>
+            {!isEditingSlots &&
+              (selectedFrame.slotsLocked ||
+                (selectedFrame.customSlots && selectedFrame.customSlots.length > 0)) && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <Lock className="w-3 h-3" />
+                  Đã khóa {currentFrameSlots.length} ô
+                </span>
+              )}
+          </div>
         )}
 
         {!isFrameDirectView && (
@@ -1235,6 +1366,67 @@ export function A4SheetPreview({
         )}
       </div>
 
+      {isFrameDirectView && autoDetectStatus && (
+        <div
+          className={`w-full max-w-2xl rounded-xl border px-3 py-1.5 text-xs font-semibold flex items-center justify-between gap-2 shadow-sm ${
+            autoDetectStatus.kind === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          <span>{autoDetectStatus.text}</span>
+          <button
+            type="button"
+            onClick={() => setAutoDetectStatus(null)}
+            className="p-0.5 rounded hover:bg-black/5"
+            aria-label="Đóng thông báo"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {isFrameDirectView && regionDrawMode !== 'off' && (
+        <div className="w-full max-w-2xl rounded-xl border border-sky-300 bg-sky-50 px-3 py-2 text-xs text-sky-950 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setRegionDrawMode('sample')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                regionDrawMode === 'sample'
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-white text-slate-700 border-sky-200 hover:bg-sky-100'
+              }`}
+            >
+              Khoanh 1 ô mẫu (tìm cả bộ)
+            </button>
+            <button
+              type="button"
+              onClick={() => setRegionDrawMode('roi')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                regionDrawMode === 'roi'
+                  ? 'bg-sky-600 text-white border-sky-600'
+                  : 'bg-white text-slate-700 border-sky-200 hover:bg-sky-100'
+              }`}
+            >
+              Khoanh vùng chứa lưới (bỏ tiêu đề)
+            </button>
+            <span className="text-[11px] text-sky-800 ml-1">
+              {regionDrawMode === 'sample'
+                ? 'Kéo chuột khoanh 1 ô ảnh trên hình bên dưới'
+                : 'Kéo chuột bao quanh vùng chứa các ô ảnh'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRegionDrawMode('off')}
+            className="px-2 py-1 rounded-lg border border-sky-300 bg-white hover:bg-sky-100 text-[11px] font-semibold text-sky-800"
+          >
+            Tắt
+          </button>
+        </div>
+      )}
+
       {/* Thanh công cụ chỉnh kích thước & vị trí ô (nhập mm trực tiếp hoặc kéo thả trên Frame) */}
       {isFrameDirectView &&
         selectedFrame &&
@@ -1269,7 +1461,25 @@ export function A4SheetPreview({
             const x = clamp01((patch.xMm ?? activeSlot.x * fw) / fw, 0, 1 - w);
             const y = clamp01((patch.yMm ?? activeSlot.y * fh) / fh, 0, 1 - h);
             const next = currentFrameSlots.map((s, idx) =>
-              idx === selectedSlotIdx ? { x, y, width: w, height: h } : s
+              idx === selectedSlotIdx ? { ...s, x, y, width: w, height: h } : s
+            );
+            onUpdateFrameSlots(selectedFrame.id, next);
+          };
+
+          const updateSelectedSlotShape = (
+            shape: PhotoboothSlotShape,
+            borderRadius?: number
+          ) => {
+            const next = currentFrameSlots.map((s, idx) =>
+              idx === selectedSlotIdx
+                ? {
+                    ...s,
+                    shape,
+                    ...(shape === 'rounded'
+                      ? { borderRadius: borderRadius ?? s.borderRadius ?? 0.14 }
+                      : { borderRadius: undefined }),
+                  }
+                : s
             );
             onUpdateFrameSlots(selectedFrame.id, next);
           };
@@ -1286,7 +1496,13 @@ export function A4SheetPreview({
               slotHeightMm: first.height * fh,
               gapXMm: gapX,
               gapYMm: gapY,
-            });
+            }).map((s) => ({
+              ...s,
+              ...(first.shape ? { shape: first.shape } : {}),
+              ...(first.borderRadius !== undefined
+                ? { borderRadius: first.borderRadius }
+                : {}),
+            }));
             onUpdateFrameSlots(selectedFrame.id, next);
           };
 
@@ -1313,6 +1529,22 @@ export function A4SheetPreview({
                   >
                     <AlignHorizontalSpaceAround className="w-3.5 h-3.5" />
                     Cân đều hàng & cột
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const mirrored = mirrorSlotsHorizontally(currentFrameSlots);
+                      if (mirrored.length > 0) {
+                        onUpdateFrameSlots(selectedFrame.id, mirrored, {
+                          gridCols: 2,
+                          gridRows: Math.max(1, Math.round(mirrored.length / 2)),
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                    title="Chỉnh xong 1 bên dải trái (hoặc phải) rồi bấm để đối xứng sang bên còn lại"
+                  >
+                    Đối xứng 2 dải
                   </button>
                   <button
                     type="button"
@@ -1354,7 +1586,7 @@ export function A4SheetPreview({
                       onUpdateFrameSlots(selectedFrame.id, next);
                       setSelectedSlotIdx(next.length - 1);
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 font-semibold"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 border border-sky-600 text-white font-semibold transition-colors"
                   >
                     <Plus className="w-3 h-3" />
                     Thêm ô
@@ -1377,6 +1609,76 @@ export function A4SheetPreview({
                   )}
                 </div>
               </div>
+
+              {/* Hình dáng Ô đang chọn (hỗ trợ khung không vuông: bo góc, tròn / oval) */}
+              {activeSlot && (
+                <div className="pt-2 border-t border-amber-200/80 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-semibold text-amber-950 mr-1">
+                    Hình dáng Ô #{selectedSlotIdx + 1}:
+                  </span>
+                  {(
+                    [
+                      ['rect', 'Vuông'],
+                      ['rounded', 'Bo góc'],
+                      ['ellipse', 'Tròn / Oval'],
+                    ] as const
+                  ).map(([shapeVal, label]) => {
+                    const active = (activeSlot.shape ?? 'rect') === shapeVal;
+                    return (
+                      <button
+                        key={shapeVal}
+                        type="button"
+                        onClick={() => updateSelectedSlotShape(shapeVal)}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors ${
+                          active
+                            ? 'bg-pink-600 text-white border-pink-600'
+                            : 'bg-white text-slate-700 border-amber-300 hover:bg-amber-100'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const shape = activeSlot.shape ?? 'rect';
+                      const radius =
+                        shape === 'rounded' ? activeSlot.borderRadius ?? 0.14 : undefined;
+                      const next = currentFrameSlots.map((s) => ({
+                        ...s,
+                        shape,
+                        borderRadius: radius,
+                      }));
+                      onUpdateFrameSlots(selectedFrame.id, next);
+                    }}
+                    className="ml-auto px-2 py-0.5 rounded-md text-[10px] font-semibold bg-white border border-amber-300 hover:bg-amber-100 text-amber-900"
+                  >
+                    Áp dụng dáng cho cả bộ
+                  </button>
+                  {(activeSlot.shape ?? 'rect') === 'rounded' && (
+                    <label className="w-full flex items-center gap-2 pt-1">
+                      <span className="text-[10px] text-amber-950 shrink-0">
+                        Độ bo góc:
+                      </span>
+                      <input
+                        type="range"
+                        min={0.04}
+                        max={0.45}
+                        step={0.02}
+                        value={activeSlot.borderRadius ?? 0.14}
+                        onChange={(e) =>
+                          updateSelectedSlotShape('rounded', Number(e.target.value))
+                        }
+                        className="flex-1 accent-sky-600 cursor-pointer"
+                      />
+                      <span className="w-8 text-right text-[10px] font-bold text-amber-950">
+                        {Math.round((activeSlot.borderRadius ?? 0.14) * 100)}%
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
 
               {/* Nhập trực tiếp kích thước & tọa độ Ô đang chọn (mm) */}
               {activeSlot && (
@@ -1507,7 +1809,7 @@ export function A4SheetPreview({
                           if (lockEqualGaps) setManualGapYMm(val);
                           applyFromSlot1WithGaps(val, nextY);
                         }}
-                        className="flex-1 accent-pink-600 cursor-pointer"
+                        className="flex-1 accent-sky-600 cursor-pointer"
                       />
                     </label>
                   )}
@@ -1545,7 +1847,7 @@ export function A4SheetPreview({
                           if (lockEqualGaps) setManualGapXMm(val);
                           applyFromSlot1WithGaps(nextX, val);
                         }}
-                        className="flex-1 accent-pink-600 cursor-pointer"
+                        className="flex-1 accent-sky-600 cursor-pointer"
                       />
                     </label>
                   )}
@@ -1584,6 +1886,18 @@ export function A4SheetPreview({
             className="w-full h-full block"
             aria-label="Xem trước bố cục in"
           />
+
+          {isFrameDirectView && selectedFrame?.overlayImageUrl && (
+            <RegionDrawOverlay
+              active={regionDrawMode !== 'off'}
+              accent={regionDrawMode === 'roi' ? 'sky' : 'emerald'}
+              label={regionDrawMode === 'roi' ? 'Vùng lưới AI' : 'Ô mẫu AI'}
+              onComplete={(rect) => {
+                const mode = regionDrawMode === 'roi' ? 'roi' : 'sample';
+                void runFrameSlotDetection(mode, rect);
+              }}
+            />
+          )}
 
           {/* Đường gióng nam châm khi kéo chỉnh ô */}
           {isFrameDirectView &&
@@ -1633,10 +1947,18 @@ export function A4SheetPreview({
                   }}
                   className={`absolute select-none touch-none cursor-move transition-colors ${
                     isSelected
-                      ? 'bg-pink-500/25 border-2 border-pink-600 ring-2 ring-pink-500/30 z-20'
-                      : 'bg-sky-500/20 border-2 border-dashed border-sky-600 hover:bg-sky-500/30 z-10'
+                      ? 'border border-pink-400/70 ring-2 ring-pink-500/20 z-20'
+                      : 'border border-dashed border-sky-400/70 z-10'
                   }`}
                 >
+                  <div
+                    style={getSlotCssShapeStyle(slot.shape, slot.borderRadius)}
+                    className={`pointer-events-none absolute inset-0 border-2 ${
+                      isSelected
+                        ? 'bg-pink-500/20 border-pink-600'
+                        : 'bg-sky-500/15 border-dashed border-sky-600'
+                    }`}
+                  />
                   <span
                     className={`pointer-events-none absolute top-1 left-1 px-1.5 py-0.5 rounded text-[10px] font-bold shadow-sm ${
                       isSelected

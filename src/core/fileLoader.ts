@@ -1,4 +1,5 @@
 import type { PhotoItem } from '../types';
+import { loadHtmlImage } from './imageUtils';
 
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|bmp|gif|avif|jfif)$/i;
 
@@ -141,20 +142,17 @@ export function extractFilesFromFileList(fileList: FileList): RawFileEntry[] {
     }));
 }
 
-export function loadImageDimensions(
+async function loadImageDimensions(
   url: string
 ): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      resolve({
-        width: img.naturalWidth || img.width,
-        height: img.naturalHeight || img.height,
-      });
-    };
-    img.onerror = () => reject(new Error('Không thể đọc file ảnh'));
-    img.src = url;
+  const img = await loadHtmlImage(url, {
+    crossOrigin: null,
+    errorMessage: 'Không thể đọc file ảnh',
   });
+  return {
+    width: img.naturalWidth || img.width,
+    height: img.naturalHeight || img.height,
+  };
 }
 
 function createPhotoId(): string {

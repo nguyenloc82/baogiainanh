@@ -1,3 +1,4 @@
+import { readLocalJson, writeLocalJson } from '../core/storageUtils';
 import type { MaterialConfig, MaterialId } from '../types';
 
 /**
@@ -6,7 +7,7 @@ import type { MaterialConfig, MaterialId } from '../types';
  * - Decal đế trắng: 21.000đ / xấp
  * - Decal đế trong: 19.000đ / xấp
  */
-export const MATERIALS: MaterialConfig[] = [
+const MATERIALS: MaterialConfig[] = [
   {
     id: 'kodak-270g',
     name: 'Giấy ảnh Kodak RC Glossy 270g',
@@ -63,55 +64,24 @@ function isValidMaterial(item: unknown): item is MaterialConfig {
 }
 
 export function loadStoredMaterials(): MaterialConfig[] {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return MATERIALS.map((m) => ({ ...m }));
+  const v2 = readLocalJson<unknown>(MATERIALS_STORAGE_KEY, null);
+  if (Array.isArray(v2)) {
+    const valid = v2.filter(isValidMaterial);
+    if (valid.length > 0) return valid;
   }
-  try {
-    const rawV2 = window.localStorage.getItem(MATERIALS_STORAGE_KEY);
-    if (rawV2) {
-      const parsed = JSON.parse(rawV2);
-      if (Array.isArray(parsed)) {
-        const valid = parsed.filter(isValidMaterial);
-        if (valid.length > 0) return valid;
-      }
-    }
 
-    // Di chuyển dữ liệu vật tư tự thêm từ v1 nếu có
-    const rawV1 = window.localStorage.getItem(CUSTOM_MATERIALS_STORAGE_KEY);
-    if (rawV1) {
-      const parsedV1 = JSON.parse(rawV1);
-      if (Array.isArray(parsedV1)) {
-        const validV1 = parsedV1.filter(isValidMaterial);
-        if (validV1.length > 0) {
-          return [...MATERIALS.map((m) => ({ ...m })), ...validV1];
-        }
-      }
+  // Di chuyển dữ liệu vật tư tự thêm từ v1 nếu có
+  const v1 = readLocalJson<unknown>(CUSTOM_MATERIALS_STORAGE_KEY, null);
+  if (Array.isArray(v1)) {
+    const validV1 = v1.filter(isValidMaterial);
+    if (validV1.length > 0) {
+      return [...MATERIALS.map((m) => ({ ...m })), ...validV1];
     }
-  } catch {
-    // Bỏ qua lỗi đọc localStorage
   }
+
   return MATERIALS.map((m) => ({ ...m }));
 }
 
 export function saveStoredMaterials(materials: MaterialConfig[]): void {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return;
-  }
-  try {
-    window.localStorage.setItem(MATERIALS_STORAGE_KEY, JSON.stringify(materials));
-  } catch {
-    // Bỏ qua nếu trình duyệt chặn lưu localStorage
-  }
-}
-
-export function resetStoredMaterials(): MaterialConfig[] {
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      window.localStorage.removeItem(MATERIALS_STORAGE_KEY);
-      window.localStorage.removeItem(CUSTOM_MATERIALS_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
-  }
-  return MATERIALS.map((m) => ({ ...m }));
+  writeLocalJson(MATERIALS_STORAGE_KEY, materials);
 }

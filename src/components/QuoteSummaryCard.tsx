@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Copy,
 } from 'lucide-react';
+import { parseClampedNumber } from '../core/imageUtils';
 import { formatVnd } from '../core/pricingEngine';
 import type { MaterialConfig, PricingSettings, QuoteResult } from '../types';
 
@@ -251,7 +252,7 @@ export function QuoteSummaryCard({
               onChange={(e) =>
                 onSettingsChange({
                   ...settings,
-                  shopeeFeePct: Math.max(0, Math.min(45, Number(e.target.value) || 0)),
+                  shopeeFeePct: parseClampedNumber(e.target.value, 0, 45, 0),
                 })
               }
               className="mt-0.5 w-full rounded-lg border border-slate-300 px-2 py-1 font-medium"

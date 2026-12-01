@@ -117,7 +117,7 @@ function pruneContainedRects(rects: FreeRect[]): FreeRect[] {
 /**
  * Tính danh sách các hình chữ nhật trống tối đa còn lại trên tờ giấy sau khi trừ đi các ô đã đặt (có chừa gutterMm).
  */
-export function computeFreeRectangles(
+function computeFreeRectangles(
   printable: FreeRect,
   occupiedCells: Pick<GridCell, 'xMm' | 'yMm' | 'widthMm' | 'heightMm'>[],
   gutterMm: number
